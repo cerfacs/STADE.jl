@@ -70,7 +70,7 @@ end
 - [x] ✅ [v0.2.2] Wrap common subexpressions into auxiliary variables
 - [x] ✅ [v0.5.0] Add `ddpgen_` stage for data-parallel mini-batch execution code via GPU-aware MPI
 - [x] ✅ [v0.4.3] Add support to `:while` statement
-- [ ] Add support to efficient differentiation of fixed-point loops 
+- [x] ✅ [v0.6.0] Add support to efficient differentiation of fixed-point loops
 - [ ] Benchmark against mainstream frameworks (e.g., JAX, PyTorch)
 
 ### Acknowledgements

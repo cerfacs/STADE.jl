@@ -164,7 +164,7 @@ function dp_unit_checks()
             stores, reads = dp_count(after, Set(stacks))
             ok_stores = want === :none ? (stores == 0 && reads == 0) : want === :some ? (stores > 0 && reads > 0) : true
             check(worst == 0.0 && ok_stores, "$(label): max difference $(worst), $(stores) stack store(s) and $(reads) read(s) left (want $(want))")
-            plan = STADE.stade_gpu(adj.adjoint, STADE.cgen_backend_cuda(); init_hosts = ih)
+            plan = STADE.stade_gpu(adj.adjoint, STADE.cgen_backend_cuda(); glue_kernels = false, init_hosts = ih)
             host = occursin("allowscalar", STADE.io_expr_to_source(plan.host))
             leaves && check(!host, "$(label): the forward loop is a device kernel")
         catch e
@@ -205,7 +205,7 @@ end""")
     ENV["STADE_DEAD_POPS"] = "0"
     try
         adj, ih = dp_adjoint(DP_UNIT[1][5])
-        plan = STADE.stade_gpu(adj.adjoint, STADE.cgen_backend_cuda(); init_hosts = ih)
+        plan = STADE.stade_gpu(adj.adjoint, STADE.cgen_backend_cuda(); glue_kernels = false, init_hosts = ih)
         check(occursin("allowscalar", STADE.io_expr_to_source(plan.host)), "STADE_DEAD_POPS=0 keeps the host loop")
     finally
         old === nothing ? delete!(ENV, "STADE_DEAD_POPS") : (ENV["STADE_DEAD_POPS"] = old)
@@ -228,7 +228,7 @@ function validate_dead_pops(; phases = (:units, :sabotage), slice = 1:typemax(In
             ("the stores of a stack that is read are dropped", "st[:mode] === :drop && lhs.args[1] in st[:eligible] && !(key in st[:reads]) && return nothing", "st[:mode] === :drop && lhs.args[1] in st[:eligible] && return nothing"),
             ("a caller's array that ends in _stack is cleaned", "return Set{Symbol}(x for x in params if x in alloc || (", "return Set{Symbol}(x for x in params if endswith(string(x), \"_stack\") || x in alloc || ("),
             ("the pass is off", "cgen_dead_pops_enabled() = get(ENV, \"STADE_DEAD_POPS\", \"1\") != \"0\"", "cgen_dead_pops_enabled() = false"),
-            ("the pass is not applied before the offload decision", "    dead_scalars && (expr = cgen_dead_pops(expr, init_hosts))\n", ""),
+            ("the pass is not applied before the offload decision", "    dead_scalars && !(split_half in (:fwd, :fixedpoint)) && (expr = cgen_dead_pops(expr, init_hosts))\n", ""),
             ("the index scalars are not expanded", "            env[lhs] = cgen_dp_canon(rhs, env, st)\n", "            nothing\n"),
             ("a read that no store matches is ignored", "all(r -> r in st[:stores], (r for r in st[:reads] if r[1] === k)) && push!(st[:eligible], k)", "push!(st[:eligible], k)"),
         ]

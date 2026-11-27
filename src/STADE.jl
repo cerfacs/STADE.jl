@@ -2095,12 +2095,74 @@ end
 
 
 # ==================== act_* ====================================
-# Forward taint analysis from independents through assignments, swept to a fixed
+# act_varied: forward taint analysis from independents through assignments, swept to a fixed
 # point. Whole-variable, monotonic: once reachable, a variable stays active past
 # a later overwrite. A single pass misses taint a loop carries into its own
 # earlier statements, so it reruns until stable (at most #variables+1 passes).
+# act_useful: the backward dual, from the dependents. A float variable is useful when its value feeds,
+# through assignments, a useful variable; a branch condition carries no derivative, so a variable that only
+# steers a condition or a loop is not useful. act_analyze, the map of the adjoint and HVP stages, is active =
+# varied AND useful: the adjoint of a variable that reaches no dependent is zero, so it needs no partial
+# and no snapshot. The tangent stages keep act_varied.
 
 function act_analyze(kernel)
+    varied = act_varied(kernel)
+    useful = act_useful(kernel)
+    return Dict{Symbol,Bool}(v => (varied[v] && get(useful, v, false)) for v in keys(varied))
+end
+
+function act_useful(kernel)
+    kinds = kernel.sig.kinds
+    useful = Dict{Symbol,Bool}(v => false for v in keys(kinds))
+    for v in kernel.sig.dependents
+        useful[v] = true
+    end
+    bound = length(useful) + 1
+    for _ in 1:bound
+        act_useful_pass!(kernel.body, useful, kinds) || break
+    end
+    return useful
+end
+
+# one pass over a statement list: the right-hand side of an assignment to a useful float variable makes every float variable it
+# reads useful. Conditions and loop bounds are never read here.
+function act_useful_pass!(body::Vector{NamedTuple}, useful::Dict{Symbol,Bool}, kinds::Dict{Symbol,Symbol})
+    changed = false
+    for stmt in body
+        if stmt.kind == :assign
+            var = stmt.lhs isa Symbol ? stmt.lhs : stmt.lhs.args[1]
+            kinds[var] in (:scalar_float, :array_float) || continue
+            get(useful, var, false) || continue
+            changed = act_useful_mark!(stmt.rhs, useful, kinds) || changed
+        elseif stmt.kind == :for || stmt.kind == :while
+            changed = act_useful_pass!(stmt.body, useful, kinds) || changed
+        elseif stmt.kind == :if
+            changed = act_useful_pass!(stmt.then, useful, kinds) || changed
+            changed = act_useful_pass!(stmt.els, useful, kinds) || changed
+        end
+    end
+    return changed
+end
+
+function act_useful_mark!(expr, useful::Dict{Symbol,Bool}, kinds::Dict{Symbol,Symbol})
+    changed = false
+    if expr isa Symbol
+        if get(kinds, expr, :none) in (:scalar_float, :array_float) && !useful[expr]
+            useful[expr] = true
+            changed = true
+        end
+    elseif expr isa Expr && expr.head == :ref
+        changed = act_useful_mark!(expr.args[1], useful, kinds)   # indices are Int64: never read
+    elseif expr isa Expr
+        start = expr.head == :call ? 2 : 1
+        for a in expr.args[start:end]
+            changed = act_useful_mark!(a, useful, kinds) || changed
+        end
+    end
+    return changed
+end
+
+function act_varied(kernel)
     active_map = Dict{Symbol,Bool}(v => false for v in keys(kernel.sig.kinds))
     for v in kernel.sig.independents
         active_map[v] = true
@@ -2584,6 +2646,41 @@ function snap_var_value_needed!(expr, acc, needed)
     return nothing
 end
 
+# Activity-aware twin of snap_var_value_needed!, used by the site-level walk only. In a nonlinear call an operand's VALUE is read only
+# by a partial that is built, and a partial is built only for an active operand: `w * r` with w inactive builds the partial of r (w), never
+# the partial of w (r), so r is not read. An operand counts iff some active operand's partial (der_partials) holds it. Under an
+# already-needed context the rule is the conservative one. An op with no partials counts every operand, as before.
+snap_expr_active(e, am) = e isa Symbol ? get(am, e, false) :
+    (e isa Expr && e.head == :ref) ? get(am, e.args[1], false) :
+    (e isa Expr && e.head == :call) ? any(a -> snap_expr_active(a, am), e.args[2:end]) : false
+snap_expr_holds(e, t) = e == t || (e isa Expr && any(a -> snap_expr_holds(a, t), e.args))
+function snap_var_value_needed_act!(expr, acc, needed, am)
+    if expr isa Expr && expr.head == :call
+        op = expr.args[1]
+        args = expr.args[2:end]
+        if needed || snap_linear_call(op, args)
+            for a in args
+                snap_var_value_needed_act!(a, acc, needed, am)
+            end
+        else
+            parts = try der_partials(op, args) catch; nothing end
+            actv = [snap_expr_active(a, am) for a in args]
+            for (i, a) in enumerate(args)
+                ni = parts === nothing || any(j -> actv[j] && snap_expr_holds(parts[j], a), eachindex(args))
+                snap_var_value_needed_act!(a, acc, ni, am)
+            end
+        end
+    elseif expr isa Expr && expr.head == :ref
+        needed && push!(acc, expr.args[1])
+        for a in expr.args[2:end]
+            snap_var_value_needed_act!(a, acc, needed, am)
+        end
+    elseif expr isa Symbol
+        needed && push!(acc, expr)
+    end
+    return nothing
+end
+
 # Every variable whose value is needed somewhere in the kernel: the union, over
 # every :assign rhs (from `needed=false`) and every :if condition (from
 # `needed=true`, deliberately not refined -- the reverse sweep never re-
@@ -2653,6 +2750,7 @@ end
 
 # the integers that own an :ivalue stack, read back from the stack map so that agen_ never recomputes the decision
 agen_itbr_vars(stacks) = Set{Symbol}(v for (k, v) in keys(stacks) if k == :ivalue)
+agen_value_stack_vars(stacks) = Set{Symbol}(v for (k, v) in keys(stacks) if k == :value)
 
 # A scalar is CARRIED only if the body reads it before assigning it. One the
 # body defines first is fresh each iteration, so its earlier value is not
@@ -3026,9 +3124,10 @@ end
 # ---- site-level (forward-seen) TBR ----
 # `snap_value_needed_vars` decides whole-variable necessity; `snap_fwd_walk!` refines to a per-write
 # decision: w needs its pre-write value iff (a) w self-references, or (b) a nonlinear read of var
-# occurred strictly before w in forward order. This is the production path, reached via snap_plan's
+# occurred strictly before w in forward order; a read counts only through the partial of an active operand
+# (snap_var_value_needed_act!). This is the production path, reached via snap_plan's
 # site_needed kwarg; stade_site_level_tbr_check asserts it stays a subset of the whole-variable set.
-function snap_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}())
+function snap_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}(), floats = nothing, replay::Bool = true, ii_plan = nothing)
     for idx in eachindex(body)
         stmt = body[idx]
         if stmt.kind == :assign
@@ -3039,20 +3138,24 @@ function snap_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}()
             # present under a linear +/- (pure accumulation needs no old
             # value: d(new)/d(old)=1).
             local_reads = Set{Symbol}()
-            snap_var_value_needed!(stmt.rhs, local_reads, false)
-            decisions[agen_site_key(body, idx)] = active_map[var] && (var in local_reads || var in seen)
+            # an assignment to an inactive float builds no partial (lin_build_stmt), so its rhs reads nothing
+            snap_var_value_needed_act!(stmt.rhs, local_reads, false, (floats !== nothing && var in floats && !active_map[var]) ? Dict{Symbol,Bool}() : active_map)
+            decisions[agen_site_key(body, idx)] = (floats === nothing ? active_map[var] : var in floats) && (var in local_reads || var in seen)
             seen = union(seen, local_reads)
             # a reset of a boxed element: see snap_boxed_reset
             snap_boxed_reset(stmt, boxed) && (seen = setdiff(seen, (var,)))
         elseif stmt.kind == :if
-            snap_var_value_needed!(stmt.cond, seen, true)   # cond always conservative
-            seen_then = snap_fwd_walk!(stmt.then, copy(seen), active_map, decisions, bvars, boxed)
-            seen_els  = snap_fwd_walk!(stmt.els,  copy(seen), active_map, decisions, bvars, boxed)
+            # the reverse sweep replays an `if` from its recorded flag, so a condition reads a value only inside a loop that is recomputed
+            replay && snap_var_value_needed!(stmt.cond, seen, true)
+            seen_then = snap_fwd_walk!(stmt.then, copy(seen), active_map, decisions, bvars, boxed, floats, replay, ii_plan)
+            seen_els  = snap_fwd_walk!(stmt.els,  copy(seen), active_map, decisions, bvars, boxed, floats, replay, ii_plan)
             seen = union(seen_then, seen_els)
         elseif stmt.kind == :for
-            seen = snap_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed)
+            # a loop the fusing pass recomputes at the backward position re-emits the conditions inside it (agen_ii_recompute_stmts)
+            replay_in = replay || (ii_plan !== nothing && get(ii_plan, agen_site_key(body, idx), :none) in (:reduction, :mixed, :recompute))
+            seen = snap_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed, floats, replay_in, ii_plan)
         elseif stmt.kind == :while
-            seen = snap_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed)
+            seen = snap_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed, floats, replay, ii_plan)
         end
     end
     # This body's block-boundary push re-establishes each of these vars at the head of its own reverse body, so every
@@ -3070,16 +3173,16 @@ end
 # need a snapshot due to a read near the bottom, one iteration back. `seen` only grows
 # across passes, so this terminates; a final pass re-walks with the converged set so
 # `decisions` reflects the fixed point.
-function snap_fwd_walk_loop!(body, in_seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}())
+function snap_fwd_walk_loop!(body, in_seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}(), floats = nothing, replay::Bool = true, ii_plan = nothing)
     seen = copy(in_seen)
     while true
         scratch = Dict{Any,Bool}()
-        out_seen = snap_fwd_walk!(body, union(seen, in_seen), active_map, scratch, bvars, boxed)
+        out_seen = snap_fwd_walk!(body, union(seen, in_seen), active_map, scratch, bvars, boxed, floats, replay, ii_plan)
         out_seen == seen && break
         seen = out_seen
     end
     final_in = union(seen, in_seen)
-    out = snap_fwd_walk!(body, final_in, active_map, decisions, bvars, boxed)
+    out = snap_fwd_walk!(body, final_in, active_map, decisions, bvars, boxed, floats, replay, ii_plan)
     # a loop that may not run has not run: what a reset inside it removed from `seen` is still seen if the body never executes
     isempty(boxed) && return out
     return union(out, intersect(in_seen, keys(boxed)))
@@ -3158,12 +3261,18 @@ function snap_boxed_reset(stmt, boxed)
     return snap_count_var_refs(stmt.rhs, l.args[1]) == 0
 end
 
+# Float variables, active or not: a write to one needs its old value saved whenever an emitted partial reads it.
+snap_float_vars(kernel) = Set{Symbol}(v for (v, k) in kernel.sig.kinds if k == :scalar_float || k == :array_float)
+
 # public entry point: per-site (not per-variable) TBR decisions for every :assign in
 # `kernel`, keyed by agen_site_key(body, idx). Consumed by snap_plan's site_needed and,
 # via stade_site_level_tbr_check, by agen_needs_snapshot.
-function snap_value_needed_sites(kernel)
+function snap_value_needed_sites(kernel; ii_plan = :all)
     decisions = Dict{Any,Bool}()
-    snap_fwd_walk!(kernel.body, Set{Symbol}(), act_analyze(kernel), decisions, snap_boundary_stack_vars(kernel), snap_boxed_arrays(kernel))
+    # ii_plan = :all keeps every condition read (the conservative set the fusing pass itself is classified from); a plan or `nothing`
+    # (fusing off) keeps only the conditions inside a loop that plan recomputes
+    snap_fwd_walk!(kernel.body, Set{Symbol}(), act_analyze(kernel), decisions, snap_boundary_stack_vars(kernel), snap_boxed_arrays(kernel), snap_float_vars(kernel),
+                   ii_plan === :all, ii_plan === :all ? nothing : ii_plan)
     return decisions
 end
 
@@ -3201,34 +3310,37 @@ end
 # parallels the frozen `statement` shape; only `:assign` gains a built `tree`.
 
 function lin_build(kernel, active_map)
-    return lin_build_body(kernel.body, active_map)
+    return lin_build_body(kernel.body, active_map, kernel.sig.kinds)
 end
 
-function lin_build_body(body, active_map)
+function lin_build_body(body, active_map, kinds = nothing)
     plan = NamedTuple[]
     for stmt in body
-        push!(plan, lin_build_stmt(stmt, active_map))
+        push!(plan, lin_build_stmt(stmt, active_map, kinds))
     end
     return plan
 end
 
-function lin_build_stmt(stmt, active_map)
+function lin_build_stmt(stmt, active_map, kinds = nothing)
     if stmt.kind == :assign
-        tree = lin_build_expr(stmt.rhs, active_map)
+        # A float variable that is not active (it reaches no dependent) gets no partial from any rhs: every leaf is built inactive.
+        var = stmt.lhs isa Symbol ? stmt.lhs : stmt.lhs.args[1]
+        dead = kinds !== nothing && get(kinds, var, :none) in (:scalar_float, :array_float) && !get(active_map, var, false)
+        tree = lin_build_expr(stmt.rhs, dead ? Dict{Symbol,Bool}() : active_map)
         return (kind = :assign, lhs = stmt.lhs, active = tree.active, tree = tree)
     elseif stmt.kind == :for
         return (kind = :for, var = stmt.var, lo = stmt.lo, hi = stmt.hi, step = stmt.step,
-                body = lin_build_body(stmt.body, active_map))
+                body = lin_build_body(stmt.body, active_map, kinds))
     elseif stmt.kind == :while
         # The condition is not linearized. It selects how many times the
         # body runs, and the trip count is replayed from a recorded value
         # rather than differentiated.
         return (kind = :while, cond = stmt.cond,
-                body = lin_build_body(stmt.body, active_map))
+                body = lin_build_body(stmt.body, active_map, kinds))
     elseif stmt.kind == :if
         return (kind = :if, cond = stmt.cond,
-                then = lin_build_body(stmt.then, active_map),
-                els = lin_build_body(stmt.els, active_map))
+                then = lin_build_body(stmt.then, active_map, kinds),
+                els = lin_build_body(stmt.els, active_map, kinds))
     end
     error("lin_build_stmt: unrecognized statement kind :$(stmt.kind)")
 end
@@ -3387,8 +3499,34 @@ end
 # sequential loop's direction), distributing each seed via der_rule(op).adjoint; pure accumulation skips resetting
 # the shadow, else it resets to 0.0. A snapshotted write pops its old value first.
 
-function agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop::Bool = true, push_pop = nothing, ii_plan = nothing, remat = nothing, primal_outputs::Bool = true)
+# Activity as the snapshot machinery sees it: a float whose old value is saved before a write counts as active even when it carries no
+# derivative (an inactive scalar a product reads together with an active array). The derivative plan keeps the true activity.
+function agen_tape_map(kernel, active_map, push_pop)
+    push_pop isa AbstractDict || return active_map
+    out = copy(active_map)
+    agen_tape_map_walk!(kernel.body, push_pop, out)
+    return out
+end
+
+function agen_tape_map_walk!(body, push_pop, out)
+    for idx in eachindex(body)
+        stmt = body[idx]
+        if stmt.kind == :assign
+            var = stmt.lhs isa Symbol ? stmt.lhs : stmt.lhs.args[1]
+            get(push_pop, agen_site_key(body, idx), false) && (out[var] = true)
+        elseif stmt.kind == :for || stmt.kind == :while
+            agen_tape_map_walk!(stmt.body, push_pop, out)
+        elseif stmt.kind == :if
+            agen_tape_map_walk!(stmt.then, push_pop, out)
+            agen_tape_map_walk!(stmt.els, push_pop, out)
+        end
+    end
+    return nothing
+end
+
+function agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop::Bool = true, push_pop = nothing, ii_plan = nothing, remat = nothing, primal_outputs::Bool = true, split::Bool = false)
     active_map = act_analyze(kernel)
+    tape_map = agen_tape_map(kernel, active_map, push_pop)
     layout = nothing
     value_needed = exempt = stacks = nothing
     if !keep_push_pop
@@ -3402,11 +3540,22 @@ function agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop::Bool = true, 
         reassigned = agen_collect_reassigned_all(kernel.body)
         exempt = agen_exempt_vars(kernel, value_needed)
         stacks = agen_stack_map(snapshot_plan)
-        layout = agen_layout(kernel, kernel.sig.kinds, active_map, value_needed, reassigned, exempt, stacks; push_pop = push_pop)
+        layout = agen_layout(kernel, kernel.sig.kinds, tape_map, value_needed, reassigned, exempt, stacks; push_pop = push_pop)
     end
     (initstacks_expr, table_names, tot_names, val_names) = agen_init_emit(kernel, snapshot_plan; keep_push_pop = keep_push_pop, layout = layout,
-                                      active_map = active_map, value_needed = value_needed, exempt = exempt, stacks = stacks, push_pop = push_pop)
+                                      active_map = tape_map, value_needed = value_needed, exempt = exempt, stacks = stacks, push_pop = push_pop)
     tier_b_extra_args = vcat(table_names, tot_names, val_names)
+    if split
+        parts = agen_adjoint_emit_(kernel, active_map, lin_plan, snapshot_plan; keep_push_pop = keep_push_pop, layout = layout, push_pop = push_pop,
+                                   tier_b_extra_args = tier_b_extra_args, ii_plan = ii_plan, remat = remat, primal_outputs = true, split = true)
+        # the unused-stack cleanup judges the two halves together: a stack the forward half records and the backward half reads is in use
+        whole = Expr(:function, Expr(:call, agen_fname(kernel.sig.name), parts.fwd.args[1].args[2:end]...), Expr(:block, parts.fwd.args[2].args..., parts.bwd.args[2].args...))
+        (whole, initstacks_expr) = agen_finalize_stacks(whole, initstacks_expr, snapshot_plan, ii_plan; force = !keep_push_pop)
+        kept = Set{Symbol}(a for a in whole.args[1].args[2:end] if a isa Symbol)
+        unused = Set{Symbol}(nm for nm in agen_stack_names(snapshot_plan) if !(nm in kept))
+        return (initstacks = initstacks_expr, forward = agen_drop_unused_stack_args(parts.fwd, unused), backward = agen_drop_unused_stack_args(parts.bwd, unused),
+                carry_init = parts.carry_init, carry_f = parts.carry_f, carry_i = parts.carry_i, restore = parts.restore, consume = parts.consume)
+    end
     (adjoint_expr, primal_pruned) = agen_adjoint_emit_(kernel, active_map, lin_plan, snapshot_plan; keep_push_pop = keep_push_pop, layout = layout, push_pop = push_pop,
                                       tier_b_extra_args = tier_b_extra_args, ii_plan = ii_plan, remat = remat, primal_outputs = primal_outputs)
     # fuse_ii_loops can leave a stack with zero remaining push!/pop!/indexed-ref references
@@ -3414,7 +3563,7 @@ function agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop::Bool = true, 
     # checked from the actual generated code, never predicted ahead of time, since a var's
     # ii_plan coverage does NOT by itself guarantee its stack is fully unused. Runs under both
     # keep_push_pop values; agen_finalize_stacks detects use under either storage mode.
-    (adjoint_expr, initstacks_expr) = agen_finalize_stacks(adjoint_expr, initstacks_expr, snapshot_plan, ii_plan; force = !keep_push_pop && (any(s -> agen_asnap_site_array(s, kernel.sig.kinds) !== nothing, snapshot_plan) || !isempty(agen_remat_cross_vars(remat))))
+    (adjoint_expr, initstacks_expr) = agen_finalize_stacks(adjoint_expr, initstacks_expr, snapshot_plan, ii_plan; force = !keep_push_pop)
     return (adjoint = adjoint_expr, initstacks = initstacks_expr, primal_pruned = primal_pruned)
 end
 
@@ -3467,6 +3616,185 @@ end
 # outputs of the kernel are then left at their input values. Returns (function expression, whether the forward sweep was dropped).
 function agen_adjoint_emit(kernel, active_map, lin_plan, sites; kw...)
     return agen_adjoint_emit_(kernel, active_map, lin_plan, sites; kw...)[1]
+end
+
+# ==== agen_split_*: the adjoint as two functions, so one recording serves many backward sweeps ====
+# `NAME_b_fwd` runs the primal and records the tape; `NAME_b_bwd` only reads the tape and accumulates the adjoints. This is the repeated-sweep
+# primitive of a fixed-point adjoint: the forward sweep does not depend on the seeds, so it runs once while the backward sweep runs once per seed.
+# What a split must settle, each with a guard:
+#   - the forward half names no adjoint (agen_split_syms! against the shadow names), else it would depend on the seed;
+#   - a scalar the backward half reads before it assigns it and the forward half leaves at function scope crosses in `__carry_f`/`__carry_i`;
+#   - the backward half rewrites some primal arrays (restores), so a repeated backward sweep needs fresh copies of those: they are listed, not copied here;
+#   - a host stack (a Vector with push!/pop!, kept for a ragged loop nest) is consumed by the backward half, so it is listed in `consume` and the caller copies it
+#     before each backward sweep that will be repeated; every indexed tape array is only read.
+function agen_split_syms!(x, acc)
+    if x isa Symbol
+        push!(acc, x)
+    elseif x isa Expr
+        x.head === :call ? foreach(a -> agen_split_syms!(a, acc), x.args[2:end]) : foreach(a -> agen_split_syms!(a, acc), x.args)
+    end
+    return nothing
+end
+
+# names assigned at function scope: at the top level or inside an `if`, never inside a loop (a loop body is its own scope)
+function agen_split_top_assigned!(stmts, acc)
+    for st in stmts
+        st isa Expr || continue
+        if st.head === :(=)
+            lhs = st.args[1]
+            lhs isa Symbol && push!(acc, lhs)
+            lhs isa Expr && lhs.head === :tuple && foreach(v -> v isa Symbol && push!(acc, v), lhs.args)
+        elseif st.head in (:+=, :-=, :*=, :/=) && st.args[1] isa Symbol
+            push!(acc, st.args[1])
+        elseif st.head === :if || st.head === :elseif
+            for b in st.args[2:end]
+                agen_split_top_assigned!(b isa Expr && b.head === :block ? b.args : Any[b], acc)
+            end
+        elseif st.head === :block
+            agen_split_top_assigned!(st.args, acc)
+        end
+    end
+    return nothing
+end
+
+# names read before every path assigns them (upward-exposed uses). A loop body may run zero times, so what it assigns does not count afterwards;
+# an `if` counts only what both of its arms assign.
+function agen_split_uev!(x, defd::Set{Symbol}, out::Set{Symbol})
+    if x isa Symbol
+        x in defd || push!(out, x)
+    elseif x isa Expr
+        h = x.head
+        if h === :(=)
+            agen_split_uev!(x.args[2], defd, out)
+            lhs = x.args[1]
+            if lhs isa Symbol
+                push!(defd, lhs)
+            elseif lhs isa Expr && lhs.head === :tuple
+                foreach(v -> v isa Symbol && push!(defd, v), lhs.args)
+            else
+                agen_split_uev!(lhs, defd, out)   # an element write reads the array name and its indices
+            end
+        elseif h in (:+=, :-=, :*=, :/=)
+            agen_split_uev!(x.args[1], defd, out)
+            agen_split_uev!(x.args[2], defd, out)
+        elseif h === :for
+            spec = x.args[1]
+            agen_split_uev!(spec.args[2], defd, out)
+            inner = copy(defd)
+            push!(inner, spec.args[1])
+            agen_split_uev!(x.args[2], inner, out)
+        elseif h === :if || h === :elseif
+            agen_split_uev!(x.args[1], defd, out)
+            d1 = copy(defd)
+            agen_split_uev!(x.args[2], d1, out)
+            if length(x.args) >= 3
+                d2 = copy(defd)
+                agen_split_uev!(x.args[3], d2, out)
+                union!(defd, intersect(d1, d2))
+            end
+        elseif h === :call
+            foreach(a -> agen_split_uev!(a, defd, out), x.args[2:end])
+        elseif h === :macrocall || h === :while
+            error("agen_split_uev!: a `$h` in a generated sweep; the split does not know how to read it")
+        else
+            foreach(a -> agen_split_uev!(a, defd, out), x.args)
+        end
+    end
+    return nothing
+end
+
+# base names of every array element written
+function agen_split_written_arrays!(x, acc)
+    x isa Expr || return nothing
+    if x.head in (:(=), :+=, :-=, :*=, :/=) && x.args[1] isa Expr && x.args[1].head === :ref && x.args[1].args[1] isa Symbol
+        push!(acc, x.args[1].args[1])
+    end
+    foreach(a -> agen_split_written_arrays!(a, acc), x.args)
+    return nothing
+end
+
+# the host stacks a sweep pops
+function agen_split_popped!(x, acc)
+    x isa Expr || return nothing
+    x.head === :call && length(x.args) >= 2 && x.args[1] === :pop! && x.args[2] isa Symbol && push!(acc, x.args[2])
+    foreach(a -> agen_split_popped!(a, acc), x.args)
+    return nothing
+end
+
+agen_split_fwd_name(name::Symbol) = Symbol(string(name) * "_b_fwd")
+agen_split_bwd_name(name::Symbol) = Symbol(string(name) * "_b_bwd")
+agen_split_carry_init_name(name::Symbol) = Symbol("initcarry_" * string(name) * "_b")
+
+function agen_split_emit(kernel, fargs, pinit, sinit, fwd, bwd, sites, stack_names, tier_b_extra_args)
+    sig = kernel.sig
+    name = sig.name
+    popped = Set{Symbol}()
+    foreach(st -> agen_split_popped!(st, popped), bwd)
+    consume = Symbol[nm for nm in vcat(stack_names, tier_b_extra_args) if nm in popped]
+    # 1. the forward half must not depend on an adjoint
+    shadow_names = Set{Symbol}(agen_shadow(a) for a in sig.args if sig.kinds[a] in (:scalar_float, :array_float))
+    for st in sinit
+        push!(shadow_names, st.args[1])
+    end
+    fwd_syms = Set{Symbol}()
+    foreach(st -> agen_split_syms!(st, fwd_syms), vcat(pinit, fwd))
+    leaked = sort(collect(intersect(fwd_syms, shadow_names)))
+    isempty(leaked) || error("stade_adjoint_split: the forward sweep of `$(name)` reads the adjoint $(join(leaked, ", ")), so one recording could not serve a second seed (fuse_ii_loops moves adjoint work into the forward sweep; the split does not use it)")
+    # 2. what the backward half reads that the forward half leaves behind
+    fwd_scope = Set{Symbol}()
+    agen_split_top_assigned!(vcat(pinit, fwd), fwd_scope)
+    exposed = Set{Symbol}()
+    let defd = Set{Symbol}()
+        for st in vcat(sinit, bwd)
+            agen_split_uev!(st, defd, exposed)
+        end
+    end
+    skip = Set{Symbol}(vcat(fargs, stack_names, tier_b_extra_args))
+    carry = sort(collect(setdiff(intersect(exposed, fwd_scope), skip)))
+    carry_f = Symbol[v for v in carry if get(sig.kinds, v, :none) == :scalar_float]
+    carry_i = Symbol[v for v in carry if get(sig.kinds, v, :none) == :scalar_int]
+    odd = [v for v in carry if !(v in carry_f) && !(v in carry_i)]
+    isempty(odd) || error("stade_adjoint_split: the backward sweep of `$(name)` reads $(join(odd, ", ")) from the forward sweep, and the split carries only Float64 and Int64 scalars")
+    # 3. primal arrays the backward half rewrites
+    written = Set{Symbol}()
+    foreach(st -> agen_split_written_arrays!(st, written), vcat(sinit, bwd))
+    restore = Symbol[a for a in sig.args if a in written && sig.kinds[a] in (:array_float, :array_int)]
+    # assemble
+    carry_args = isempty(carry) ? Symbol[] : Symbol[:__carry_f, :__carry_i]
+    fwd_body = Any[]
+    # a carried name not assigned at the top of the forward half starts defined, so the store at the end cannot meet an unassigned name
+    pinit_names = Set{Symbol}(st.args[1] for st in pinit if st isa Expr && st.head === :(=) && st.args[1] isa Symbol)
+    for v in carry
+        v in pinit_names || push!(fwd_body, Expr(:(=), v, v in carry_f ? 0.0 : 0))
+    end
+    append!(fwd_body, pinit)
+    append!(fwd_body, fwd)
+    for (k, v) in enumerate(carry_f)
+        push!(fwd_body, :(__carry_f[$k] = $v))
+    end
+    for (k, v) in enumerate(carry_i)
+        push!(fwd_body, :(__carry_i[$k] = $v))
+    end
+    push!(fwd_body, emit_return_nothing())
+    bwd_body = Any[]
+    for (k, v) in enumerate(carry_f)
+        push!(bwd_body, :($v = __carry_f[$k]))
+    end
+    for (k, v) in enumerate(carry_i)
+        push!(bwd_body, :($v = __carry_i[$k]))
+    end
+    append!(bwd_body, sinit)
+    append!(bwd_body, bwd)
+    scalar_args = [a for a in sig.args if sig.kinds[a] == :scalar_float]
+    push!(bwd_body, emit_return_scalars([agen_shadow(a) for a in scalar_args]))
+    cse_names = agen_cse_float_names(sig, sites)
+    mk(fn, body) = Expr(:function, Expr(:call, fn, fargs..., carry_args...), Expr(:block, emit_cse_stmts(body, Ref(0), cse_names)...))
+    carry_init = isempty(carry) ? nothing :
+        Expr(:function, Expr(:call, agen_split_carry_init_name(name)),
+             Expr(:block, :(__carry_f = zeros(Float64, $(length(carry_f)))), :(__carry_i = zeros(Int64, $(length(carry_i)))),
+                  Expr(:return, Expr(:tuple, :__carry_f, :__carry_i))))
+    return (fwd = mk(agen_split_fwd_name(name), fwd_body), bwd = mk(agen_split_bwd_name(name), bwd_body), carry_f = carry_f, carry_i = carry_i,
+            restore = restore, consume = consume, carry_init = carry_init)
 end
 
 # The forward sweep can be dropped when the backward body (the generated statements, not the kernel) never reads a name that the primal writes, and never touches a
@@ -3639,7 +3967,7 @@ function agen_prune_dead_primal(kernel, body, stack_names)
 end
 
 function agen_adjoint_emit_(kernel, active_map, lin_plan, sites; keep_push_pop::Bool = true, layout = nothing, push_pop = nothing,
-                            tier_b_extra_args::Vector{Symbol} = Symbol[], ii_plan = nothing, remat = nothing, primal_outputs::Bool = true)
+                            tier_b_extra_args::Vector{Symbol} = Symbol[], ii_plan = nothing, remat = nothing, primal_outputs::Bool = true, split::Bool = false)
     fname = agen_fname(kernel.sig.name)
     stacks = agen_stack_map(sites)
     # `tier_b_extra_args` (Phase D) is the same table/total/value-table name list agen_init_emit
@@ -3655,11 +3983,15 @@ function agen_adjoint_emit_(kernel, active_map, lin_plan, sites; keep_push_pop::
 
     ectx = (keep_push_pop = keep_push_pop, loop_ctx = Any[], layout = layout, push_pop = push_pop, ii_plan = ii_plan, remat = remat)
 
+    tape_map = agen_tape_map(kernel, active_map, push_pop)
     body = Any[]
-    append!(body, agen_local_primal_inits(kernel, active_map, agen_itbr_vars(stacks)))
-    append!(body, agen_local_shadow_inits(kernel, active_map))
-    fwd = agen_forward_body(kernel.body, kernel.sig.kinds, active_map, value_needed, reassigned, stacks, exempt; ectx = ectx, lin_body = lin_plan, unsafe = unsafe)
-    bwd = agen_backward_body(lin_plan, kernel.body, kernel.sig.kinds, active_map, unsafe, value_needed, reassigned, stacks, exempt; ectx = ectx)
+    pinit = agen_local_primal_inits(kernel, tape_map, agen_itbr_vars(stacks), agen_value_stack_vars(stacks))
+    sinit = agen_local_shadow_inits(kernel, active_map)
+    append!(body, pinit)
+    append!(body, sinit)
+    fwd = agen_forward_body(kernel.body, kernel.sig.kinds, tape_map, value_needed, reassigned, stacks, exempt; ectx = ectx, lin_body = lin_plan, unsafe = unsafe)
+    bwd = agen_backward_body(lin_plan, kernel.body, kernel.sig.kinds, tape_map, unsafe, value_needed, reassigned, stacks, exempt; ectx = ectx)
+    split && return agen_split_emit(kernel, fargs, pinit, sinit, fwd, bwd, sites, agen_stack_names(sites), tier_b_extra_args)
     skipped = !primal_outputs && agen_forward_skippable(kernel, fwd, bwd, agen_stack_names(sites), tier_b_extra_args)
     skipped || append!(body, fwd)
     append!(body, bwd)
@@ -4441,6 +4773,38 @@ function agen_var_value_needed!(expr, acc, needed)
     return nothing
 end
 
+# see snap_var_value_needed_act!'s comment -- identical logic, duplicated for the same purity-rule reason as every other agen_-prefixed pair.
+agen_expr_active(e, am) = e isa Symbol ? get(am, e, false) :
+    (e isa Expr && e.head == :ref) ? get(am, e.args[1], false) :
+    (e isa Expr && e.head == :call) ? any(a -> agen_expr_active(a, am), e.args[2:end]) : false
+agen_expr_holds(e, t) = e == t || (e isa Expr && any(a -> agen_expr_holds(a, t), e.args))
+function agen_var_value_needed_act!(expr, acc, needed, am)
+    if expr isa Expr && expr.head == :call
+        op = expr.args[1]
+        args = expr.args[2:end]
+        if needed || agen_linear_call(op, args)
+            for a in args
+                agen_var_value_needed_act!(a, acc, needed, am)
+            end
+        else
+            parts = try der_partials(op, args) catch; nothing end
+            actv = [agen_expr_active(a, am) for a in args]
+            for (i, a) in enumerate(args)
+                ni = parts === nothing || any(j -> actv[j] && agen_expr_holds(parts[j], a), eachindex(args))
+                agen_var_value_needed_act!(a, acc, ni, am)
+            end
+        end
+    elseif expr isa Expr && expr.head == :ref
+        needed && push!(acc, expr.args[1])
+        for a in expr.args[2:end]
+            agen_var_value_needed_act!(a, acc, needed, am)
+        end
+    elseif expr isa Symbol
+        needed && push!(acc, expr)
+    end
+    return nothing
+end
+
 function agen_value_needed_vars(kernel)
     acc = Set{Symbol}()
     agen_collect_value_needed!(kernel.body, acc)
@@ -4505,25 +4869,29 @@ end
 # every agen_/snap_ pair in this file. stade_site_level_tbr_check asserts exact Dict
 # equality against snap_value_needed_sites on every call -- forward push and backward pop
 # must decide identically at every site or push/pop counts desync.
-function agen_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}())
+function agen_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}(), floats = nothing, replay::Bool = true, ii_plan = nothing)
     for idx in eachindex(body)
         stmt = body[idx]
         if stmt.kind == :assign
             var = stmt.lhs isa Symbol ? stmt.lhs : stmt.lhs.args[1]
             local_reads = Set{Symbol}()
-            agen_var_value_needed!(stmt.rhs, local_reads, false)
-            decisions[agen_site_key(body, idx)] = active_map[var] && (var in local_reads || var in seen)
+            # an assignment to an inactive float builds no partial (lin_build_stmt), so its rhs reads nothing
+            agen_var_value_needed_act!(stmt.rhs, local_reads, false, (floats !== nothing && var in floats && !active_map[var]) ? Dict{Symbol,Bool}() : active_map)
+            decisions[agen_site_key(body, idx)] = (floats === nothing ? active_map[var] : var in floats) && (var in local_reads || var in seen)
             seen = union(seen, local_reads)
             agen_boxed_reset(stmt, boxed) && (seen = setdiff(seen, (var,)))
         elseif stmt.kind == :if
-            agen_var_value_needed!(stmt.cond, seen, true)
-            seen_then = agen_fwd_walk!(stmt.then, copy(seen), active_map, decisions, bvars, boxed)
-            seen_els  = agen_fwd_walk!(stmt.els,  copy(seen), active_map, decisions, bvars, boxed)
+            # the reverse sweep replays an `if` from its recorded flag, so a condition reads a value only inside a loop that is recomputed
+            replay && agen_var_value_needed!(stmt.cond, seen, true)
+            seen_then = agen_fwd_walk!(stmt.then, copy(seen), active_map, decisions, bvars, boxed, floats, replay, ii_plan)
+            seen_els  = agen_fwd_walk!(stmt.els,  copy(seen), active_map, decisions, bvars, boxed, floats, replay, ii_plan)
             seen = union(seen_then, seen_els)
         elseif stmt.kind == :for
-            seen = agen_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed)
+            # a loop the fusing pass recomputes at the backward position re-emits the conditions inside it (agen_ii_recompute_stmts)
+            replay_in = replay || (ii_plan !== nothing && get(ii_plan, agen_site_key(body, idx), :none) in (:reduction, :mixed, :recompute))
+            seen = agen_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed, floats, replay_in, ii_plan)
         elseif stmt.kind == :while
-            seen = agen_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed)
+            seen = agen_fwd_walk_loop!(stmt.body, seen, active_map, decisions, bvars, boxed, floats, replay, ii_plan)
         end
     end
     # end-of-body block-boundary kill -- see snap_fwd_walk!'s comment for the full argument
@@ -4532,16 +4900,16 @@ function agen_fwd_walk!(body, seen, active_map, decisions, bvars = Set{Symbol}()
     return setdiff(seen, kill)
 end
 
-function agen_fwd_walk_loop!(body, in_seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}())
+function agen_fwd_walk_loop!(body, in_seen, active_map, decisions, bvars = Set{Symbol}(), boxed = Dict{Symbol,Any}(), floats = nothing, replay::Bool = true, ii_plan = nothing)
     seen = copy(in_seen)
     while true
         scratch = Dict{Any,Bool}()
-        out_seen = agen_fwd_walk!(body, union(seen, in_seen), active_map, scratch, bvars, boxed)
+        out_seen = agen_fwd_walk!(body, union(seen, in_seen), active_map, scratch, bvars, boxed, floats, replay, ii_plan)
         out_seen == seen && break
         seen = out_seen
     end
     final_in = union(seen, in_seen)
-    out = agen_fwd_walk!(body, final_in, active_map, decisions, bvars, boxed)
+    out = agen_fwd_walk!(body, final_in, active_map, decisions, bvars, boxed, floats, replay, ii_plan)
     # see snap_fwd_walk_loop!
     isempty(boxed) && return out
     return union(out, intersect(in_seen, keys(boxed)))
@@ -4612,9 +4980,13 @@ function agen_boxed_reset(stmt, boxed)
     return agen_count_var_refs(stmt.rhs, l.args[1]) == 0
 end
 
-function agen_value_needed_sites(kernel)
+# see snap_float_vars -- duplicated for the same purity-rule reason as every other agen_-prefixed pair
+agen_float_vars(kernel) = Set{Symbol}(v for (v, k) in kernel.sig.kinds if k == :scalar_float || k == :array_float)
+
+function agen_value_needed_sites(kernel; ii_plan = :all)
     decisions = Dict{Any,Bool}()
-    agen_fwd_walk!(kernel.body, Set{Symbol}(), act_analyze(kernel), decisions, agen_boundary_stack_vars(kernel), agen_boxed_arrays(kernel))
+    agen_fwd_walk!(kernel.body, Set{Symbol}(), act_analyze(kernel), decisions, agen_boundary_stack_vars(kernel), agen_boxed_arrays(kernel), agen_float_vars(kernel),
+                   ii_plan === :all, ii_plan === :all ? nothing : ii_plan)
     return decisions
 end
 
@@ -6688,11 +7060,12 @@ end
 # snapshotting can get pushed (reading its pre-overwrite value) as early as the first loop
 # iteration, before any primal assignment. Without this, that first push would be an
 # UndefVarError. Harmless for locals that don't need it.
-function agen_local_primal_inits(kernel, active_map, itbr = Set{Symbol}())
+function agen_local_primal_inits(kernel, active_map, itbr = Set{Symbol}(), stacked = Set{Symbol}())
     arg_set = Set(kernel.sig.args)
     exprs = Any[]
     for v in sort(collect(keys(kernel.sig.kinds)))
-        if !(v in arg_set) && kernel.sig.kinds[v] == :scalar_float && active_map[v]
+        # a float with a value stack is pushed at a block boundary even when no write of it is a site (a condition alone no longer makes one)
+        if !(v in arg_set) && kernel.sig.kinds[v] == :scalar_float && (active_map[v] || v in stacked)
             push!(exprs, Expr(:(=), v, 0.0))
         end
         # a restored integer is pushed before its first write too, so it must exist by then
@@ -6734,13 +7107,14 @@ function hvp_emit(kernel, active_map, lin_plan, sites; keep_push_pop::Bool = tru
     reassigned = agen_collect_reassigned_all(kernel.body)
     unsafe = agen_unsafe_int_vars(kernel, agen_itbr_vars(stacks))
     exempt = agen_exempt_vars(kernel, value_needed)
+    tape_map = agen_tape_map(kernel, active_map, push_pop)
 
     ectx = (keep_push_pop = keep_push_pop, loop_ctx = Any[], layout = layout, push_pop = push_pop, ii_plan = ii_plan, remat = remat)
 
     cse_counter = Ref(0)
     cse_floats = agen_cse_float_names(sig, sites)
-    fwd = emit_cse_stmts(agen_forward_body(kernel.body, sig.kinds, active_map, value_needed, reassigned, stacks, exempt; ectx = ectx, lin_body = lin_plan, unsafe = unsafe), cse_counter, cse_floats)
-    bwd = emit_cse_stmts(agen_backward_body(lin_plan, kernel.body, sig.kinds, active_map, unsafe, value_needed, reassigned, stacks, exempt; ectx = ectx), cse_counter, cse_floats)
+    fwd = emit_cse_stmts(agen_forward_body(kernel.body, sig.kinds, tape_map, value_needed, reassigned, stacks, exempt; ectx = ectx, lin_body = lin_plan, unsafe = unsafe), cse_counter, cse_floats)
+    bwd = emit_cse_stmts(agen_backward_body(lin_plan, kernel.body, sig.kinds, tape_map, unsafe, value_needed, reassigned, stacks, exempt; ectx = ectx), cse_counter, cse_floats)
 
     shadow_of = hvp_shadow_map(kernel, sites)
     hvp_register_temp_shadows!(shadow_of, fwd)
@@ -6759,11 +7133,11 @@ function hvp_emit(kernel, active_map, lin_plan, sites; keep_push_pop::Bool = tru
     sizing_stmts = Any[]
     total_of = Dict{Symbol,Symbol}()
     if !keep_push_pop && layout !== nothing && !isempty(layout.tainted_stacks)
-        (sizing_stmts, total_of) = agen_tier_b_sizing_stmts(kernel, active_map, value_needed, exempt, stacks, layout.tainted_stacks; push_pop = push_pop)
+        (sizing_stmts, total_of) = agen_tier_b_sizing_stmts(kernel, tape_map, value_needed, exempt, stacks, layout.tainted_stacks; push_pop = push_pop)
     end
     append!(body, sizing_stmts)
     append!(body, hvp_shadow_stack_inits(sites, shadow_of, keep_push_pop, layout, total_of))
-    append!(body, agen_local_primal_inits(kernel, active_map, agen_itbr_vars(stacks)))
+    append!(body, agen_local_primal_inits(kernel, tape_map, agen_itbr_vars(stacks), agen_value_stack_vars(stacks)))
     append!(body, agen_local_shadow_inits(kernel, active_map))
     append!(body, hvp_local_second_inits(kernel, shadow_of))
     append!(body, hvp_double_body(fwd, shadow_of))
@@ -7025,8 +7399,58 @@ end
 # ingest drops it instead of refusing the whole initstacks.
 cgen_is_sizehint(s) = s isa Expr && s.head == :call && !isempty(s.args) && s.args[1] == :sizehint!
 
+# `if cond; error("...") end` is the raise of a fixed-point adjoint whose sweeps did not settle (agen_fp_rewrite). The ingest drops it and the stage puts the
+# raise back on the host function (cgen_fp_raise_append).
+cgen_is_fp_raise(s) = s isa Expr && s.head === :if && length(s.args) == 2 && (b = agen_fp_stmts(s.args[2]); length(b) == 1 && b[1] isa Expr && b[1].head === :call &&
+                      b[1].args[1] === :error && length(b[1].args) == 2 && b[1].args[2] isa String)
+
+# The message of the raise of a fixed-point adjoint whose sweeps did not settle: the CPU adjoint (agen_fp_rewrite) and the device host function (cgen_fp_raise_append) share it.
+agen_fp_unsettled_message(name) = "$(name): the reverse sweeps did not settle the state adjoint, the iteration does not contract"
+
+# The raise for a device adjoint, as the last host statement before the return: one scalar read of `fp_info` inside the backend's allowscalar block
+# (about 12 us on a V100). The ingest dropped the CPU form of it. The JACC exit wait leaves the return inside a trailing block (after its synchronize): the
+# raise goes in front of the return there. A host function without an `fp_info` parameter, or without a trailing return, is returned unchanged.
+function cgen_fp_raise_insert(stmts::Vector, chk)
+    isempty(stmts) && return nothing
+    last = stmts[end]
+    last isa Expr && last.head === :return && return Any[stmts[1:end-1]..., chk, last]
+    if last isa Expr && last.head === :block
+        inner = cgen_fp_raise_insert(Any[s for s in last.args if !(s isa LineNumberNode)], chk)
+        inner === nothing && return nothing
+        return Any[stmts[1:end-1]..., Expr(:block, inner...)]
+    end
+    return nothing
+end
+
+function cgen_fp_raise_append(host::Expr, allowscalar)
+    (host.head === :function && :fp_info in host.args[1].args[2:end]) || return host
+    name = host.args[1].args[1]
+    chk = Expr(:macrocall, allowscalar, nothing, Expr(:block, :(fp_info[5] == 0.0 || error(fp_info[5] == 2.0 ? $(agen_fp_cutoff_message(name)) : $(agen_fp_unsettled_message(name))))))
+    out = cgen_fp_raise_insert(Any[s for s in host.args[2].args if !(s isa LineNumberNode)], chk)
+    out === nothing && return host
+    return Expr(:function, host.args[1], Expr(:block, out...))
+end
+
+# A guard condition: arithmetic and comparison calls over parameters and numbers only (no array read, no other statement's value).
+cgen_guard_cond_ok(c, params) = c isa Number || (c isa Symbol && c in params) || (c isa Expr && c.head === :call && c.args[1] isa Symbol && all(a -> cgen_guard_cond_ok(a, params), c.args[2:end]))
+
+# The leading argument guards of an input function (`if cond; error("...") end` before any other statement, the condition reading only scalar parameters, e.g. the
+# `ck < 1` guard of a checkpointed initstacks) are dropped by the ingest like the fp raise; the stage puts them back first on the host function.
+function cgen_guard_prepend(host::Expr, expr::Expr)
+    (host.head === :function && expr.head === :function) || return host
+    params = Set{Symbol}(a isa Expr ? a.args[1] : a for a in host.args[1].args[2:end])
+    guards = Any[]
+    for s in expr.args[2].args
+        s isa LineNumberNode && continue
+        (cgen_is_fp_raise(s) && cgen_guard_cond_ok(s.args[1], params)) || break
+        push!(guards, s)
+    end
+    isempty(guards) && return host
+    return Expr(:function, host.args[1], Expr(:block, guards..., Any[s for s in host.args[2].args if !(s isa LineNumberNode)]...))
+end
+
 function cgen_parse_generated_statements(stmts::Vector)
-    return NamedTuple[cgen_parse_generated_statement(s) for s in stmts if !cgen_is_sizehint(s)]
+    return NamedTuple[cgen_parse_generated_statement(s) for s in stmts if !cgen_is_sizehint(s) && !cgen_is_fp_raise(s)]
 end
 
 function cgen_parse_generated_statement(stmt)
@@ -9460,6 +9884,63 @@ function cgen_array_sliced_by_decoded_loopvar(widxs, ridxs, body::Vector{NamedTu
     return true
 end
 
+# A write index built from the loop variable by `mod`/`rem`, with no `div` beside it (the digits of a fused nest come in pairs), no array read
+# and no dimension that is the loop variable itself: two iterations reach one element once the trip count passes the modulus.
+# Equal read and write indices then do not make the iterations independent, so such an array must be accumulate-only.
+function cgen_writes_collide_by_mod(widxs, defs::Dict{Symbol,Any}, loopvar::Symbol)
+    for w in widxs
+        ex = Any[cgen_expand_scalar_defs(e, defs, 8) for e in w]
+        any(e -> e === loopvar, ex) && continue
+        info = (mod = Ref(false), dv = Ref(false), ref = Ref(false), lv = Ref(false))
+        for e in ex; cgen_mod_scan!(e, loopvar, info); end
+        info.mod[] && info.lv[] && !info.dv[] && !info.ref[] && return true
+    end
+    return false
+end
+
+# The scalars a loop body assigns exactly once, anywhere in it (branches and inner loops included), from a right side with no array read.
+function cgen_nested_scalar_defs(body::Vector{NamedTuple})
+    cnt = Dict{Symbol,Int}(); rhs = Dict{Symbol,Any}()
+    cgen_nested_defs_walk!(body, cnt, rhs)
+    return Dict{Symbol,Any}(k => v for (k, v) in rhs if cnt[k] == 1 && !cgen_expr_has_ref(v) && !cgen_expr_contains(v, k))
+end
+
+function cgen_nested_defs_walk!(body::Vector{NamedTuple}, cnt::Dict{Symbol,Int}, rhs::Dict{Symbol,Any})
+    for st in body
+        if st.kind == :assign && st.lhs isa Symbol
+            cnt[st.lhs] = get(cnt, st.lhs, 0) + 1
+            rhs[st.lhs] = st.rhs
+        elseif st.kind == :if
+            cgen_nested_defs_walk!(st.then, cnt, rhs); cgen_nested_defs_walk!(st.els, cnt, rhs)
+        elseif st.kind == :for
+            cnt[st.var] = get(cnt, st.var, 0) + 2
+            cgen_nested_defs_walk!(st.body, cnt, rhs)
+        elseif st.kind == :while
+            cgen_nested_defs_walk!(st.body, cnt, rhs)
+        end
+    end
+    return nothing
+end
+
+function cgen_expand_scalar_defs(x, defs::Dict{Symbol,Any}, depth::Int)
+    x isa Symbol && return (depth > 0 && haskey(defs, x)) ? cgen_expand_scalar_defs(defs[x], defs, depth - 1) : x
+    x isa Expr || return x
+    return Expr(x.head, Any[cgen_expand_scalar_defs(a, defs, depth) for a in x.args]...)
+end
+
+function cgen_mod_scan!(x, loopvar::Symbol, info)
+    x === loopvar && (info.lv[] = true)
+    x isa Expr || return nothing
+    x.head == :ref && (info.ref[] = true)
+    if x.head == :call && x.args[1] in (:mod, :rem, :%) && length(x.args) >= 2 && cgen_expr_contains(x.args[2], loopvar)
+        info.mod[] = true
+    elseif x.head == :call && x.args[1] in (:div, :fld, :cld, :÷) && any(a -> cgen_expr_contains(a, loopvar), x.args[2:end])
+        info.dv[] = true
+    end
+    for a in x.args; cgen_mod_scan!(a, loopvar, info); end
+    return nothing
+end
+
 # Gate for the GPU split. The strict predicate runs first, so every loop that cgen_reduction_only_loop accepts is accepted here
 # with the same synth. The idiom predicate only relaxes the array check. A refusal names the smallest failing array.
 # `idiom` is true when an accepted loop needed the idiom predicate for at least one array.
@@ -9481,9 +9962,10 @@ function cgen_split_loop_gate(body::Vector{NamedTuple}, loopvar::Symbol, known_c
     idiom = false
     for (arr, widxs) in summary.writes
         ridxs = get(summary.reads, arr, Any[])
-        cgen_array_ok_strict(body, arr, widxs, ridxs, loopvar, summary.defs) && continue
+        collide = cgen_writes_collide_by_mod(widxs, merge(summary.defs, cgen_nested_scalar_defs(body)), loopvar)
+        !collide && cgen_array_ok_strict(body, arr, widxs, ridxs, loopvar, summary.defs) && continue
         cgen_array_sliced_by_decoded_loopvar(widxs, ridxs, body, summary.defs, loopvar, bounds, protect) && continue
-        if arr isa Symbol && cgen_array_ok_idiom(body, arr)
+        if arr isa Symbol && (collide ? cgen_array_accumulate_only(body, arr) : cgen_array_ok_idiom(body, arr))
             idiom = true
             continue
         end
@@ -10196,6 +10678,508 @@ function cgen_kernel_def_ok(build)
     end
 end
 
+# ---- serial track: an order-dependent loop run by one device thread ----
+# A loop the gates keep on the host because its iterations must run in order (a recurrence, an in-place sweep, a running sum read in its own loop)
+# costs one scalar device access per array element it touches, about 10 us each on a V100. The same loop in ONE device thread runs in source order,
+# so its result is the host result, at about 0.15 us per element. The track applies to a loop with no parallel loop inside it (an inner loop that
+# would become a kernel keeps its host form: one thread would lose that parallelism). Scalars go in by value as kernel arguments. A scalar the loop
+# assigns and that a later statement reads comes back in one UInt64 box, one device-to-host copy per launch, holding the bits of the value.
+# cgen_body leaves a marker around the loop; cgen_serial_apply, the last pass of stade_gpu, turns it into the kernel and the launch, so no earlier
+# pass sees the kernel. Only a loop that assigns no boxed scalar qualifies: a boxed name is a device array, and a one-thread write to it is not a plain assignment.
+cgen_serial_stages() = (:scalar, :accread, :array, :rmw, :overlap, :kernel_def)
+cgen_serial_marker_name() = Symbol("@__stade_serial")
+
+# names a body reads before they are certainly assigned: the scalars (and arrays) the kernel must receive. `defined` holds the names assigned on every path so far.
+function cgen_serial_live_in(body::Vector{NamedTuple}, defined::Set{Symbol}, out::Set{Symbol})
+    defined = copy(defined)
+    note(vars) = for v in vars; v in defined || push!(out, v); end
+    for st in body
+        if st.kind == :assign
+            note(cgen_read_vars(st.rhs))
+            st.lhs isa Expr && note(cgen_read_vars(st.lhs))
+            st.lhs isa Symbol && push!(defined, st.lhs)
+        elseif st.kind == :if
+            note(cgen_read_vars(st.cond))
+            dt = cgen_serial_live_in(st.then, defined, out)
+            de = cgen_serial_live_in(st.els, defined, out)
+            defined = intersect(dt, de)
+        elseif st.kind == :for
+            note(cgen_read_vars(st.lo)); note(cgen_read_vars(st.hi)); note(cgen_read_vars(st.step))
+            # a loop may run zero times: what its body assigns is not certain afterwards
+            cgen_serial_live_in(st.body, union(defined, Set([st.var])), out)
+        elseif st.kind == :while
+            note(cgen_read_vars(st.cond))
+            cgen_serial_live_in(st.body, defined, out)
+        else
+            error("cgen_serial_live_in: unsupported statement kind $(st.kind)")
+        end
+    end
+    return defined
+end
+
+# `v` has a value on the host when the loop starts: a function argument, or assigned at the top level of an enclosing body before the statement holding the loop.
+# The copy-back statement reads `v` to learn its type, so a name that fails this test keeps the loop on the host.
+function cgen_serial_defined_before(root_body, target_body, v::Symbol, fn_args::Set{Symbol})
+    v in fn_args && return true
+    path = ii_find_ancestor_path(root_body, target_body, false)
+    path === nothing && return false
+    for (body, idx, _) in path
+        any(st -> st.kind == :assign && st.lhs === v, body[1:idx-1]) && return true
+    end
+    return false
+end
+
+function cgen_serial_plan(stmt, owner::Symbol, backend, reduce_vars::Set{Symbol}, fn_args::Set{Symbol}, box_reads::Set{Symbol}, boxable::Set{Symbol}, outer_defs, known_consts, root_body, reduction_threshold::Int, depth::Int)
+    cgen_contains_stackop(stmt.body) && return nothing
+    # the inner loops, host form, with the serial track off: a kernel or a reduction in there means a parallel loop the one thread would serialize
+    sk = Expr[]; sdec = NamedTuple[]
+    inner_backend = merge(backend, (serial_loops = false,))
+    body_exprs = cgen_body(stmt.body, sk, owner, inner_backend, copy(reduce_vars), fn_args; reduction_threshold, outer_defs, outer_known_consts = known_consts, root_body, decisions = sdec, boxable, box_reads, depth = depth + 1)
+    (isempty(sk) && all(d -> d.verdict === :host, sdec)) || return nothing
+    assigned = cgen_all_assigned_scalars(stmt.body)
+    boxed = union(reduce_vars, box_reads, get(backend, :serial_boxed, Set{Symbol}()))
+    isempty(intersect(assigned, boxed)) || return nothing
+    live_in = Set{Symbol}()
+    note(vars) = for v in vars; push!(live_in, v); end
+    note(cgen_read_vars(stmt.lo)); note(cgen_read_vars(stmt.hi)); note(cgen_read_vars(stmt.step))
+    cgen_serial_live_in(stmt.body, Set([stmt.var]), live_in)
+    delete!(live_in, stmt.var)
+    # a function argument that the loop assigns may be the value the function returns, and the return statement is not in the body: it is live-out
+    escapes = union(ii_escapes_nested(root_body, stmt.body, assigned), intersect(assigned, fn_args))
+    # in an enclosing loop the next repetition reads what this one assigned: a scalar the loop reads before it assigns it (live in) is live-out
+    path = ii_find_ancestor_path(root_body, stmt.body, false)
+    (path !== nothing && any(p -> p[3], path)) && union!(escapes, intersect(assigned, live_in))
+    outs = sort(collect(intersect(assigned, escapes)); by = string)
+    all(v -> cgen_serial_defined_before(root_body, stmt.body, v, fn_args), outs) || return nothing
+    args = sort(collect(union(live_in, outs)); by = string)
+    inner = NamedTuple[merge(d, (verdict = :serial,)) for d in sdec]
+    return (body = body_exprs, args = args, outs = outs, assigned = assigned, inner = inner)
+end
+
+cgen_serial_marker(stmt, plan) = Expr(:macrocall, cgen_serial_marker_name(), nothing, QuoteNode((args = plan.args, outs = plan.outs)),
+                                      emit_forloop(stmt.var, stmt.lo, stmt.hi, stmt.step, plan.body))
+
+# the marker's loop without its allowscalar wrappers: inside a kernel every statement is a device statement
+function cgen_serial_strip(e, asc)
+    e isa Expr || return e
+    if e.head === :macrocall
+        e.args[1] == asc || error("cgen_serial_apply: a serial loop holds the macro `$(e.args[1])`, which the kernel cannot take")
+        return Expr(:block, Any[cgen_serial_strip(a, asc) for a in e.args[3:end]]...)
+    end
+    return Expr(e.head, Any[cgen_serial_strip(a, asc) for a in e.args]...)
+end
+
+cgen_serial_helper_exprs() = Expr[
+    :(__stade_so_pack(v::Float64) = reinterpret(UInt64, v)),
+    :(__stade_so_pack(v::Integer) = reinterpret(UInt64, Int64(v))),
+    :(__stade_so_unpack(like::Float64, u::UInt64) = reinterpret(Float64, u)),
+    :(__stade_so_unpack(like::Integer, u::UInt64) = typeof(like)(reinterpret(Int64, u)))]
+
+# Last pass of stade_gpu with serial_loops: every marker becomes a one-thread kernel and its launch. Returns (host, kernels, helpers).
+function cgen_serial_apply(host::Expr, kernels::Vector{Expr}, backend)
+    (host.head === :function && length(host.args) == 2 && host.args[2] isa Expr && host.args[2].head === :block) || return (host, kernels, Expr[])
+    hname = host.args[1].args[1]
+    base = endswith(string(hname), backend.suffix) ? string(hname)[1:end-length(backend.suffix)] : string(hname)
+    newk = copy(kernels)
+    count = Ref(0)
+    uses_box = Ref(false)
+    function rewrite(e)
+        e isa Expr || return e
+        if e.head === :macrocall && e.args[1] === cgen_serial_marker_name()
+            meta = e.args[3].value
+            count[] += 1
+            n = count[]
+            kname = Symbol(backend.kernel_tag * "_serial_" * base * "_" * string(n) * "!")
+            boxn = Symbol("__so_", n); valn = Symbol("__sv_", n)
+            kargs = Any[meta.args...]
+            kbody = Any[cgen_serial_strip(e.args[4], backend.allowscalar_macro)]
+            stmts = Any[]
+            if !isempty(meta.outs)
+                uses_box[] = true
+                push!(kargs, :__so)
+                for (k, v) in enumerate(meta.outs)
+                    push!(kbody, Expr(:(=), Expr(:ref, :__so, k), Expr(:call, :__stade_so_pack, v)))
+                end
+                push!(stmts, Expr(:(=), boxn, Expr(:call, Expr(:curly, backend.arrtype, :UInt64), :undef, length(meta.outs))))
+            end
+            push!(kbody, emit_return_nothing())
+            push!(newk, Expr(:function, Expr(:call, kname, kargs...), Expr(:block, kbody...)))
+            largs = Any[meta.args...]
+            isempty(meta.outs) || push!(largs, boxn)
+            push!(stmts, Expr(:macrocall, backend.launch_macro, nothing, Expr(:(=), backend.threads_kw, 1), Expr(:(=), backend.blocks_kw, 1), Expr(:call, kname, largs...)))
+            if !isempty(meta.outs)
+                push!(stmts, Expr(:(=), valn, Expr(:call, :Array, boxn)))
+                for (k, v) in enumerate(meta.outs)
+                    push!(stmts, Expr(:(=), v, Expr(:call, :__stade_so_unpack, v, Expr(:ref, valn, k))))
+                end
+            end
+            return Expr(:block, stmts...)
+        end
+        return Expr(e.head, Any[rewrite(a) for a in e.args]...)
+    end
+    newhost = rewrite(host)
+    return (newhost, newk, uses_box[] ? cgen_serial_helper_exprs() : Expr[])
+end
+
+# ---- glue kernels (stade_gpu(...; glue_kernels = true), CUDA and Float64) ----
+# A `CUDA.@allowscalar begin ... end` block of the host function is the glue between two kernels: each scalar read or write in it is a host-device copy (about 10 us).
+# This pass runs the statements of such a block that touch the device as one one-thread kernel (no copy, launched like any other kernel) and keeps on the host
+# what only the host can do. A Float64 scalar that is assigned by glue and read only by glue and as a kernel argument (`alpha = rs[1] / s[1]`) becomes a one-element
+# device box with the same name, and the kernels that took it by value read `alpha[1]`. A scalar the host reads itself (an if, a bound, an index) stays on the host.
+cgen_glue_pure_calls() = Set{Symbol}([:+, :-, :*, :/, :^, :%, :div, :mod, :max, :min, :abs, :sqrt, :exp, :log, :log10, :sin, :cos, :tan, :asin, :acos, :atan, :sinh, :cosh, :tanh, :sign, :floor, :ceil, :trunc])
+
+# a statement that the kernel can run: numbers, symbols, array reads and the arithmetic calls
+function cgen_glue_dev_ok(e, calls::Set{Symbol})
+    e isa Number && return true
+    e isa Symbol && return true
+    e isa Expr || return false
+    if e.head === :ref
+        return all(a -> cgen_glue_dev_ok(a, calls), e.args)
+    elseif e.head === :call
+        e.args[1] isa Symbol && e.args[1] in calls || return false
+        return all(a -> cgen_glue_dev_ok(a, calls), e.args[2:end])
+    end
+    return false
+end
+
+# the symbols an expression reads (call heads excluded)
+function cgen_glue_syms!(out::Set{Symbol}, e)
+    if e isa Symbol
+        push!(out, e)
+    elseif e isa Expr
+        if e.head === :call
+            foreach(a -> cgen_glue_syms!(out, a), e.args[2:end])
+        else
+            foreach(a -> cgen_glue_syms!(out, a), e.args)
+        end
+    end
+    return out
+end
+
+# the expression is Float64 whatever its operands are: a float literal, a `/`, or a float math function
+function cgen_glue_float_evident(e)
+    e isa Float64 && return true
+    e isa Expr || return false
+    if e.head === :call && e.args[1] isa Symbol && e.args[1] in (:/, :sqrt, :exp, :log, :log10, :sin, :cos, :tan, :asin, :acos, :atan, :sinh, :cosh, :tanh)
+        return true
+    end
+    return any(cgen_glue_float_evident, e.args)
+end
+
+# the statements of a glue block, without line numbers
+cgen_glue_stmts(blk::Expr) = Any[a for a in blk.args if !(a isa LineNumberNode)]
+
+function cgen_glue_is_block(e, asc)
+    return e isa Expr && e.head === :macrocall && length(e.args) == 3 && e.args[1] == asc && e.args[3] isa Expr && e.args[3].head === :block
+end
+
+# one scan of the host function: the glue blocks in order, where each symbol is used outside them, and the launches
+function cgen_glue_scan(host::Expr, backend)
+    asc = backend.allowscalar_macro
+    blocks = Vector{Any}[]
+    host_uses = Dict{Symbol,Int}()
+    host_assigned = Set{Symbol}()
+    launches = Tuple{Symbol,Vector{Any}}[]
+    launch_uses = Dict{Symbol,Int}()
+    bump(v) = (host_uses[v] = get(host_uses, v, 0) + 1)
+    function scan_syms(e)
+        for v in cgen_glue_syms!(Set{Symbol}(), e); bump(v); end
+    end
+    function walk(e)
+        if e isa Symbol
+            bump(e)
+        elseif e isa Expr
+            if cgen_glue_is_block(e, asc)
+                push!(blocks, cgen_glue_stmts(e.args[3]))
+            elseif e.head === :macrocall && e.args[1] == backend.launch_macro
+                for a in e.args[3:end]
+                    if a isa Expr && a.head === :call && a.args[1] isa Symbol
+                        push!(launches, (a.args[1], Any[x for x in a.args[2:end]]))
+                        for x in a.args[2:end]; x isa Symbol ? (launch_uses[x] = get(launch_uses, x, 0) + 1) : scan_syms(x); end
+                    else
+                        scan_syms(a)
+                    end
+                end
+            elseif e.head === :macrocall
+                foreach(walk, e.args[3:end])
+            elseif e.head === :(=) && e.args[1] isa Symbol
+                push!(host_assigned, e.args[1]); walk(e.args[2])
+            elseif e.head === :for && e.args[1] isa Expr && e.args[1].head === :(=)
+                e.args[1].args[1] isa Symbol && push!(host_assigned, e.args[1].args[1])
+                walk(e.args[1].args[2]); walk(e.args[2])
+            elseif e.head === :call
+                foreach(walk, e.args[2:end])
+            else
+                foreach(walk, e.args)
+            end
+        end
+        return nothing
+    end
+    # `v = 0.0` declarations in the straight-line prefix of the function body are not host writes: a box starts at 0.0 and takes their place
+    zero_decls = Set{Symbol}()
+    skip = Set{UInt}()
+    for st in host.args[2].args
+        st isa LineNumberNode && continue
+        (st isa Expr && st.head === :(=)) || break
+        if st.args[1] isa Symbol && st.args[2] isa Float64 && st.args[2] == 0.0 && !(st.args[1] in zero_decls)
+            push!(zero_decls, st.args[1]); push!(skip, objectid(st))
+        end
+    end
+    for st in host.args[2].args
+        objectid(st) in skip && continue
+        walk(st)
+    end
+    return (blocks = blocks, host_uses = host_uses, host_assigned = host_assigned, launches = launches, zero_decls = zero_decls, launch_uses = launch_uses)
+end
+
+# labels of one block: :p (pure host, no device data), :d (device), :h (host with device reads)
+function cgen_glue_label(st, C::Set{Symbol}, calls::Set{Symbol})
+    (st isa Expr && st.head === :(=)) || return :h
+    lhs, rhs = st.args
+    syms = cgen_glue_syms!(Set{Symbol}(), rhs)
+    dev_data = cgen_expr_has_ref(rhs) || !isempty(intersect(syms, C))
+    if lhs isa Symbol
+        cgen_glue_dev_ok(rhs, calls) || return :h
+        lhs in C && return :d
+        return dev_data ? :d : :p
+    elseif lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol
+        return cgen_glue_dev_ok(lhs, calls) && cgen_glue_dev_ok(rhs, calls) ? :d : :h
+    end
+    return :h
+end
+
+# placement of one block: the pure statements that can move to the front, and the runs of the rest in order.
+# returns (hoisted, runs) with runs a vector of (kind, statements) and kind :d or :h
+function cgen_glue_place(stmts::Vector{Any}, labels::Vector{Symbol})
+    hoisted = Any[]; runs = Tuple{Symbol,Vector{Any}}[]
+    written = Set{Symbol}(); readset = Set{Symbol}()
+    for (st, lb) in zip(stmts, labels)
+        syms = st isa Expr && st.head === :(=) ? cgen_glue_syms!(Set{Symbol}(), st.args[2]) : cgen_glue_syms!(Set{Symbol}(), st)
+        lhs = st isa Expr && st.head === :(=) ? st.args[1] : nothing
+        kind = lb
+        if lb === :p && lhs isa Symbol && isempty(intersect(syms, written)) && !(lhs in readset) && !(lhs in written)
+            push!(hoisted, st); continue
+        end
+        kind = lb === :d ? :d : :h
+        if isempty(runs) || runs[end][1] !== kind
+            push!(runs, (kind, Any[]))
+        end
+        push!(runs[end][2], st)
+        if lhs isa Symbol
+            push!(written, lhs)
+            union!(readset, syms)
+        else
+            union!(readset, cgen_glue_syms!(Set{Symbol}(), st))
+        end
+    end
+    return (hoisted, runs)
+end
+
+# the first mention of v in the statements, in order, is a plain assignment that does not read v (or there is none): the statements do not depend on an earlier value of v
+function cgen_glue_first_is_def(stmts, v::Symbol)
+    for st in stmts
+        if st isa Expr && st.head === :(=)
+            lhs, rhs = st.args
+            in_rhs = v in cgen_glue_syms!(Set{Symbol}(), rhs)
+            in_lhs_idx = lhs isa Expr && v in cgen_glue_syms!(Set{Symbol}(), lhs)
+            (in_rhs || in_lhs_idx) && return false
+            lhs === v && return true
+        else
+            v in cgen_glue_syms!(Set{Symbol}(), st) && return false
+        end
+    end
+    return true
+end
+
+function cgen_glue_apply(host::Expr, kernels::Vector{Expr}, backend; jacc::Bool = false)
+    (host.head === :function && length(host.args) == 2 && host.args[2] isa Expr && host.args[2].head === :block) || return (host, kernels)
+    asc = backend.allowscalar_macro
+    calls = cgen_glue_pure_calls()
+    params = Set{Symbol}(a isa Symbol ? a : (a isa Expr && a.head === :(::) ? a.args[1] : :_) for a in host.args[1].args[2:end])
+    sc = cgen_glue_scan(host, backend)
+    blocks = sc.blocks
+    isempty(blocks) && return (host, kernels)
+    kdef = Dict{Symbol,Int}(k.args[1].args[1] => i for (i, k) in enumerate(kernels))
+    # candidates: a plain scalar that glue assigns, proven Float64, that the host itself never touches
+    assigned_in = Dict{Symbol,Vector{Any}}()
+    for blk in blocks, st in blk
+        st isa Expr && st.head === :(=) && st.args[1] isa Symbol && push!(get!(assigned_in, st.args[1], Any[]), st.args[2])
+    end
+    C = Set{Symbol}()
+    for (v, rhss) in assigned_in
+        v in params && continue
+        v in sc.host_assigned && continue
+        get(sc.host_uses, v, 0) == 0 || continue
+        any(cgen_glue_float_evident, rhss) || continue
+        push!(C, v)
+    end
+    sites = Dict{Symbol,Vector{Vector{Any}}}()
+    for (kn, args) in sc.launches
+        push!(get!(sites, kn, Vector{Any}[]), args)
+    end
+    function assigns_param(kn, pn)
+        found = Ref(false)
+        function w(e)
+            e isa Expr || return
+            (e.head === :(=) && e.args[1] === pn) && (found[] = true)
+            foreach(w, e.args)
+        end
+        w(kernels[kdef[kn]].args[2])
+        return found[]
+    end
+    forced_h = Set{UInt}()
+    labelsof(C) = [Symbol[objectid(st) in forced_h ? :h : cgen_glue_label(st, C, calls) for st in blk] for blk in blocks]
+    changed = true
+    while changed
+        changed = false
+        # a candidate that a launch cannot take as a box leaves the set: the callee is no kernel of this function, assigns the parameter, or another site passes a value there
+        for (kn, ss) in sites
+            npos = maximum(length(a) for a in ss)
+            for pos in 1:npos
+                cs = Symbol[a[pos] for a in ss if pos <= length(a) && a[pos] isa Symbol && a[pos] in C]
+                isempty(cs) && continue
+                good = haskey(kdef, kn) && length(cs) == length(ss)
+                if good
+                    kp = kernels[kdef[kn]].args[1].args[2:end]
+                    jacc && (kp = kp[2:end])
+                    good = pos <= length(kp) && kp[pos] isa Symbol && !assigns_param(kn, kp[pos])
+                end
+                if !good
+                    for v in cs; delete!(C, v); end
+                    changed = true
+                end
+            end
+        end
+        labels = labelsof(C)
+        placed = [cgen_glue_place(blocks[b], labels[b]) for b in eachindex(blocks)]
+        # a local of a kernel must not be seen outside its run
+        for b in eachindex(blocks)
+            for (kind, rst) in placed[b][2]
+                kind === :d || continue
+                inrun = Set{UInt}(objectid(x) for x in rst)
+                for st in rst
+                    (st isa Expr && st.head === :(=) && st.args[1] isa Symbol) || continue
+                    v = st.args[1]
+                    v in C && continue
+                    bad = get(sc.host_uses, v, 0) > 0 || get(sc.launch_uses, v, 0) > 0 || v in params || v in sc.host_assigned || !cgen_glue_first_is_def(rst, v)
+                    for st2 in blocks[b]
+                        (objectid(st2) in inrun) && continue
+                        v in cgen_glue_syms!(Set{Symbol}(), st2) && (bad = true)
+                    end
+                    for b2 in eachindex(blocks)
+                        b2 == b && continue
+                        cgen_glue_first_is_def(blocks[b2], v) || (bad = true)
+                    end
+                    if bad && !(objectid(st) in forced_h)
+                        push!(forced_h, objectid(st)); changed = true
+                    end
+                end
+            end
+        end
+        # a candidate that a statement left on the host mentions is a host use
+        labels = labelsof(C)
+        for b in eachindex(blocks), (st, lb) in zip(blocks[b], labels[b])
+            lb === :d && continue
+            for v in intersect(cgen_glue_syms!(Set{Symbol}(), st), C)
+                delete!(C, v); changed = true
+            end
+            (st isa Expr && st.head === :(=) && st.args[1] isa Symbol && st.args[1] in C) && (delete!(C, st.args[1]); changed = true)
+        end
+    end
+    labels = labelsof(C)
+    placed = [cgen_glue_place(blocks[b], labels[b]) for b in eachindex(blocks)]
+    any(p -> any(r -> r[1] === :d, p[2]), placed) || return (host, kernels)
+    # ---- rewrite ----
+    hname = host.args[1].args[1]
+    base = endswith(string(hname), backend.suffix) ? string(hname)[1:end-length(backend.suffix)] : string(hname)
+    newk = copy(kernels)
+    nglue = Ref(0)
+    boxref(e) = e isa Symbol && e in C ? Expr(:ref, e, 1) : (e isa Expr ? Expr(e.head, Any[boxref(a) for a in e.args]...) : e)
+    # a call head must stay a symbol: boxref only touches symbols that are candidate names
+    function kernel_for(rst)
+        nglue[] += 1
+        kname = Symbol(backend.kernel_tag * "_glue_" * base * "_" * string(nglue[]) * "!")
+        body = Any[]
+        defined = Set{Symbol}(); free = Symbol[]
+        function note_reads(e)
+            for v in cgen_glue_syms!(Set{Symbol}(), e)
+                (v in defined) || v in free || push!(free, v)
+            end
+        end
+        for st in rst
+            lhs, rhs = st.args
+            note_reads(rhs)
+            if lhs isa Symbol
+                if lhs in C
+                    (lhs in defined) || lhs in free || push!(free, lhs)
+                    push!(body, Expr(:(=), Expr(:ref, lhs, 1), boxref(rhs)))
+                else
+                    push!(defined, lhs)
+                    push!(body, Expr(:(=), lhs, boxref(rhs)))
+                end
+            else
+                note_reads(lhs)
+                push!(body, Expr(:(=), boxref(lhs), boxref(rhs)))
+            end
+        end
+        # the free symbols that are candidates are boxes; every other free symbol is an array or a host value passed as it is
+        push!(body, emit_return_nothing())
+        if jacc
+            # past jgen_max_splat_args() free variables JACC's splat compiles to a dynamic call no GPU can run: the kernel takes one tuple, as a loop kernel does
+            packed = length(free) > jgen_max_splat_args()
+            tname = Symbol("__jargs_", kname)
+            kbody = Any[Expr(:(=), v, Expr(:ref, :__jargs, k)) for (k, v) in enumerate(free) if packed]
+            push!(newk, Expr(:function, Expr(:call, kname, :__jacc_i, (packed ? Any[:__jargs] : free)...), Expr(:block, kbody..., body...)))
+            launch = Expr(:macrocall, backend.launch_macro, nothing, Expr(:(=), :range, 1), Expr(:call, kname, (packed ? Any[tname] : free)...))
+            return packed ? Expr(:block, Expr(:(=), tname, Expr(:tuple, free...)), launch) : launch
+        end
+        push!(newk, Expr(:function, Expr(:call, kname, free...), Expr(:block, body...)))
+        return Expr(:macrocall, backend.launch_macro, nothing, Expr(:(=), backend.threads_kw, 1), Expr(:(=), backend.blocks_kw, 1), Expr(:call, kname, free...))
+    end
+    bi = Ref(0)
+    function rewrite(e)
+        e isa Expr || return e
+        if cgen_glue_is_block(e, asc)
+            bi[] += 1
+            b = bi[]
+            (hoisted, runs) = placed[b]
+            out = Any[]
+            append!(out, hoisted)
+            for (kind, rst) in runs
+                if kind === :d
+                    push!(out, kernel_for(rst))
+                else
+                    needs = any(st -> cgen_expr_has_ref(st) || !isempty(intersect(cgen_glue_syms!(Set{Symbol}(), st), C)), rst)
+                    push!(out, needs ? Expr(:macrocall, asc, nothing, Expr(:block, rst...)) : Expr(:block, rst...))
+                end
+            end
+            return Expr(:block, out...)
+        end
+        return Expr(e.head, Any[rewrite(a) for a in e.args]...)
+    end
+    newhost = rewrite(host)
+    # the boxes, at the top of the function; the kernels that took a candidate by value read its box
+    boxes = Any[Expr(:(=), v, Expr(:call, backend.arrtype, Expr(:vect, 0.0))) for v in sort(collect(C); by = string)]
+    rest = Any[st for st in newhost.args[2].args if !(st isa Expr && st.head === :(=) && st.args[1] isa Symbol && st.args[1] in C && st.args[1] in sc.zero_decls && st.args[2] isa Float64 && st.args[2] == 0.0)]
+    newhost = Expr(:function, newhost.args[1], Expr(:block, boxes..., rest...))
+    for (kn, ss) in sites
+        haskey(kdef, kn) || continue
+        kp = Any[a for a in kernels[kdef[kn]].args[1].args[2:end]]
+        jacc && (kp = kp[2:end])
+        pos_box = Set{Int}(pos for args in ss for (pos, a) in enumerate(args) if a isa Symbol && a in C)
+        isempty(pos_box) && continue
+        pn = Set{Symbol}(kp[pos] for pos in pos_box)
+        function sub(e)
+            e isa Symbol && e in pn && return Expr(:ref, e, 1)
+            e isa Expr || return e
+            return Expr(e.head, Any[sub(a) for a in e.args]...)
+        end
+        k = kernels[kdef[kn]]
+        newk[kdef[kn]] = Expr(:function, k.args[1], sub(k.args[2]))
+    end
+    return (newhost, newk)
+end
+
 # ---- host-side body walk: splits device kernels off ----
 # Host-side body walk: splits off one device kernel per eligible iteration-independent loop; anything left over runs as ordinary host-side
 # Julia, wrapped in one allowscalar_macro block if a touched statement reads a device array (confirmed live-GPU crash otherwise).
@@ -10516,6 +11500,11 @@ function cgen_body(body::Vector{NamedTuple}, kernels::Vector{Expr}, owner::Symbo
             stage === :ok && !cgen_liveout_is_zeroed(stmt, root_body, cgen_collect_loop_vars(root_body, Set{Symbol}()), synth === nothing ? Dict{Symbol,Any}() : synth, gate.saveonly) && (stage = :liveout)
             eligible = stage === :ok
             verdict = :host
+            # serial track (stade_gpu(...; serial_loops = true)): a loop the gates keep on the host for its order, with no parallel loop inside, runs in one device thread
+            serial = nothing
+            if !eligible && local_red === nothing && get(backend, :serial_loops, false) === true && stage in cgen_serial_stages()
+                serial = cgen_serial_plan(stmt, owner, backend, reduce_vars, fn_args, box_reads, boxable, outer_defs, known_consts, root_body, reduction_threshold, depth)
+            end
             if eligible
                 red = cgen_idiomatic_scalar_reduction(stmt.body, stmt.var; hdr = stmt)
                 verdict = red !== nothing ? :reduction : :kernel
@@ -10610,6 +11599,11 @@ function cgen_body(body::Vector{NamedTuple}, kernels::Vector{Expr}, owner::Symbo
                                           cgen_trip_count(stmt.lo, stmt.step, stmt.hi),
                                           min(reduction_threshold, cgen_local_reduction_threshold())),
                                      Any[loop_branch], red_branch))
+            elseif serial !== nothing
+                verdict = :serial
+                push!(exprs, cgen_serial_marker(stmt, serial))
+                decisions === nothing || append!(decisions, serial.inner)
+                get(backend, :serial_log, nothing) === nothing || push!(backend.serial_log, serial.assigned)
             else
                 push!(exprs, emit_forloop(stmt.var, stmt.lo, stmt.hi, stmt.step, cgen_body(stmt.body, kernels, owner, backend, reduce_vars, fn_args; reduction_threshold, outer_defs, outer_known_consts = known_consts, root_body, decisions, boxable, box_reads, depth = depth + 1)))
             end
@@ -12055,6 +13049,8 @@ function cgen_host_box_refs(e, vars::Set{Symbol}, asc, inside::Bool = false)
         end
         return Expr(h, args...)
     end
+    # the argument tuple of a packed launch (jgen_launch_expr) holds the boxes themselves, like the arguments of an unpacked launch
+    h == :(=) && length(e.args) == 2 && e.args[1] isa Symbol && startswith(String(e.args[1]), "__jargs_") && e.args[2] isa Expr && e.args[2].head == :tuple && return e
     uses(e) || return e
     return inside ? sub(e) : wrap(Expr(:block, sub(e)))
 end
@@ -12066,7 +13062,10 @@ function cgen_emit(gk, backend; reduction_threshold::Int = cgen_reduction_thresh
     outer_defs = cgen_scalar_def_map(gk.body)
     decisions = NamedTuple[]
     boxable = cgen_boxable_locals(gk.body, fn_args)
-    host_body = cgen_body(gk.body, kernels, gk.name, backend, reduce_vars, fn_args; reduction_threshold, outer_defs, decisions, boxable)
+    # serial track: the loops it takes record what they assign (serial_log), and may not assign a scalar that ends up boxed (serial_boxed, filled by the extra pass below)
+    serial_on = get(backend, :serial_loops, false) === true
+    sbackend = serial_on ? merge(backend, (serial_log = Set{Symbol}[], serial_boxed = Set{Symbol}())) : backend
+    host_body = cgen_body(gk.body, kernels, gk.name, sbackend, reduce_vars, fn_args; reduction_threshold, outer_defs, decisions, boxable)
     # a loop that reads a boxed name needs the second pass (see cgen_box_read_names); one that reads none keeps the first
     box_reads = Set{Symbol}()
     settled = false
@@ -12077,9 +13076,19 @@ function cgen_emit(gk, backend; reduction_threshold::Int = cgen_reduction_thresh
         end
         box_reads = copy(reduce_vars)
         kernels = Expr[]; reduce_vars = Set{Symbol}(); decisions = NamedTuple[]
-        host_body = cgen_body(gk.body, kernels, gk.name, backend, reduce_vars, fn_args; reduction_threshold, outer_defs, decisions, boxable, box_reads)
+        serial_on && (sbackend = merge(backend, (serial_log = Set{Symbol}[], serial_boxed = Set{Symbol}())))
+        host_body = cgen_body(gk.body, kernels, gk.name, sbackend, reduce_vars, fn_args; reduction_threshold, outer_defs, decisions, boxable, box_reads)
     end
     settled || error("cgen_emit: the set of boxed scalars did not settle for $(gk.name)")
+    if serial_on && any(a -> !isempty(intersect(a, reduce_vars)), sbackend.serial_log)
+        # a serial loop assigns a scalar that another loop boxed: run the pass again with the final boxed set closed to the serial track
+        rv0 = copy(reduce_vars)
+        sbackend = merge(backend, (serial_log = Set{Symbol}[], serial_boxed = copy(rv0)))
+        kernels = Expr[]; reduce_vars = Set{Symbol}(); decisions = NamedTuple[]
+        host_body = cgen_body(gk.body, kernels, gk.name, sbackend, reduce_vars, fn_args; reduction_threshold, outer_defs, decisions, boxable, box_reads)
+        reduce_vars == rv0 || error("cgen_emit: the serial track changed the boxed scalars of $(gk.name)")
+        any(a -> !isempty(intersect(a, reduce_vars)), sbackend.serial_log) && error("cgen_emit: a serial loop of $(gk.name) assigns a boxed scalar")
+    end
     host_body = Any[cgen_host_box_refs(st, reduce_vars, backend.allowscalar_macro) for st in host_body]
     isempty(kernels) || pushfirst!(host_body, :(nthread_per_block = 256))
     # Every scalar cross-thread reduction free var must already be a 1-element device array
@@ -12209,6 +13218,19 @@ end
 # Only the restores of STADE's own stacks are deleted (a parameter that an `initstacks_*` host allocates), and only a stack that nothing reads any more
 # loses its stores. STADE_DEAD_POPS=0 switches it off.
 cgen_dead_pops_enabled() = get(ENV, "STADE_DEAD_POPS", "1") != "0"
+
+# The two halves of stade_adjoint_split share one tape: the stores of the forward half are read by the backward half, which is another function.
+# The passes that see one function only (cgen_dead_pops drops the stores that nothing in the function reads, and the stack shrink of the CUDA stage drops
+# and compacts a stack) must leave a half alone. A half is recognised by the name that agen_split_fwd_name and agen_split_bwd_name give it.
+function cgen_split_half(expr::Expr)
+    (expr.head === :function && expr.args[1] isa Expr && expr.args[1].head === :call && expr.args[1].args[1] isa Symbol) || return nothing
+    name = string(expr.args[1].args[1])
+    endswith(name, "_b_fwd") && return :fwd
+    endswith(name, "_b_bwd") && return :bwd
+    # a agen_adjoint_fixedpoint adjoint writes its `fp_info` and nothing in the function reads it: the stage must keep those stores
+    :fp_info in expr.args[1].args[2:end] && return :fixedpoint
+    return nothing
+end
 
 function cgen_dead_pops_stacks(expr::Expr, init_hosts)
     init_hosts === nothing && return Set{Symbol}()
@@ -15706,6 +16728,10 @@ jgen_host_fname(name::Symbol) = Symbol(string(name) * "_jacc")
 # JACC API: a future AMDGPU/Metal-backed image needs a different default.
 jgen_default_allowscalar_macro() = Expr(:., :CUDA, QuoteNode(Symbol("@allowscalar")))
 
+# the backend record of the JACC glue pass: the launch is `JACC.@parallel_for range = 1`, the kernels take the index first (`jacc_kernel_*!(__jacc_i, ...)`)
+jgen_glue_backend() = (allowscalar_macro = jgen_default_allowscalar_macro(), launch_macro = Expr(:., :JACC, QuoteNode(Symbol("@parallel_for"))),
+                       kernel_tag = "jacc", suffix = "_jacc", arrtype = Expr(:., :JACC, QuoteNode(:array)), threads_kw = :range, blocks_kw = :range)
+
 function jgen_emit(gk; reduction_threshold::Int = cgen_reduction_threshold_default(), allowscalar_macro = jgen_default_allowscalar_macro(), hoist_atomics::Bool = true)
     kernels = Expr[]
     reduce_vars = Set{Symbol}()
@@ -15907,6 +16933,8 @@ end
 # JACC's default launch synchronizes the stream after every kernel (CUDA.@sync). `sync = false` leaves the kernels in the stream; kernels of one stream run in order, so the
 # next launch needs no wait, and any read of a device array from the host (JACC.to_host, Array(x), a scalar read) waits for the stream by itself. What changes is the return of the
 # generated host function: it returns when the last kernel is queued, not finished. A caller that times it, or hands a device array to another stream, synchronizes first.
+# `jacc_async_wait = true` (the default with `jacc_async = true`) removes that burden: the host function waits once, at its exit (`jgen_async_exit_wait`), so the launches inside stay
+# asynchronous and the caller sees finished kernels. `jacc_async_wait = false` is the v0.5.26 behavior above.
 # Measured on a V100: 2 to 7 percent of the adjoint of unet2, transformer and mlp3_push, more for a kernel of many short launches.
 function jgen_async_launches(e)
     e isa Expr || return e
@@ -15917,6 +16945,31 @@ function jgen_async_launches(e)
         return Expr(:call, e.args[1], Expr(:parameters, e.args[2].args..., Expr(:kw, :sync, false)), e.args[3:end]...)
     end
     return Expr(e.head, Any[jgen_async_launches(a) for a in e.args]...)
+end
+
+# Every `return` of the host function first waits for the stream. A return value is computed before the wait (it can be a host scalar read from the device, which waits itself). A
+# function that falls off its end returns the value of its last statement, so that statement is treated the same way. An exception leaves the queue as it is: a failed call has no result.
+function jgen_async_exit_wait(host::Expr)
+    host.head === :function || return host
+    wait = Expr(:call, Expr(:., :JACC, QuoteNode(:synchronize)))
+    function rew(e)
+        e isa Expr || return e
+        if e.head === :return
+            v = isempty(e.args) ? :nothing : rew(e.args[1])
+            return Expr(:block, Expr(:(=), :__jr, v), wait, Expr(:return, :__jr))
+        end
+        return Expr(e.head, Any[rew(a) for a in e.args]...)
+    end
+    body = rew(host.args[2])
+    if !(body isa Expr && body.head === :block && !isempty(body.args))
+        body = Expr(:block, body)
+    end
+    last_stmt = body.args[end]
+    # a tail `return` is already rewritten into a block that waits; anything else is waited for here
+    if !(last_stmt isa Expr && last_stmt.head === :block && length(last_stmt.args) == 3 && last_stmt.args[2] == wait)
+        body.args[end] = Expr(:block, Expr(:(=), :__jr, last_stmt), wait, :__jr)
+    end
+    return Expr(:function, host.args[1], body)
 end
 
 jgen_split_backend_flag() = :__stade_jcu
@@ -16501,7 +17554,7 @@ end
 # val_'s machinery) would make the two layers mutually dependent. Calling the same pipeline
 # stages keeps val_ resting only on the codegen pipeline.
 function val_build_tangent(kernel)
-    active_map = act_analyze(kernel)
+    active_map = act_varied(kernel)
     lin_plan = lin_build(kernel, active_map)
     return tgen_emit(kernel, lin_plan)
 end
@@ -16663,8 +17716,11 @@ function val_randn(rng, dims::Integer...)
     return A
 end
 
+# float_range names float arguments (scalars or arrays) to draw uniformly from [lo, hi] instead of from a normal: a kernel that takes a
+# logarithm or a square root of an input needs inputs of one sign, and a draw around zero fails it half the time (phc_colebrook).
 function val_random_values(kernel, shapes::Dict, int_args::Dict{Symbol,Int};
-                            scale::Float64 = 1.0, idx_cap::Union{Int,Nothing} = nothing)
+                            scale::Float64 = 1.0, idx_cap::Union{Int,Nothing} = nothing,
+                            float_range::Union{Dict{Symbol,Tuple{Float64,Float64}},Nothing} = nothing)
     sig = kernel.sig
     values = Dict{Symbol,Any}()
 # val_grow_shapes sizes every array_float/array_int arg's every dimension to the same N. array_int
@@ -16682,7 +17738,10 @@ function val_random_values(kernel, shapes::Dict, int_args::Dict{Symbol,Int};
     # coding anything about what the ratio means.
     for a in sig.args
         k = sig.kinds[a]
-        if k == :scalar_float
+        if float_range !== nothing && haskey(float_range, a)
+            lo, hi = float_range[a]
+            values[a] = k == :scalar_float ? lo + (hi - lo) * rand() : lo .+ (hi - lo) .* rand(shapes[a]...)
+        elseif k == :scalar_float
             values[a] = a in divisors ? scale * (1.0 + 0.1 * val_randn()) : scale * val_randn()
         elseif k == :array_float
             values[a] = a in divisors ? scale .* (1.0 .+ 0.1 .* val_randn(shapes[a]...)) : scale .* val_randn(shapes[a]...)
@@ -16699,7 +17758,8 @@ end
 # make a compressed-id argument scaled by a stride before indexing unsatisfiable at any N. Starting idx_cap
 # small and growing it outward still finds direct-indexing kernels' previous idx_cap==N solution immediately.
 function val_grow_shapes(kernel, primal_fn::Function, int_args::Dict{Symbol,Int};
-                          start::Int = 4, growth::Int = 2, max_size::Int = 512)
+                          start::Int = 4, growth::Int = 2, max_size::Int = 512,
+                          float_range::Union{Dict{Symbol,Tuple{Float64,Float64}},Nothing} = nothing)
     sig = kernel.sig
     ndims_of = Dict(a => val_arg_ndims(kernel, a) for a in sig.args
                      if sig.kinds[a] in (:array_float, :array_int))
@@ -16708,7 +17768,7 @@ function val_grow_shapes(kernel, primal_fn::Function, int_args::Dict{Symbol,Int}
         N = start
         while N <= max_size
             shapes = Dict(a => ntuple(_ -> N, ndims_of[a]) for a in keys(ndims_of))
-            trial = val_random_values(kernel, shapes, int_args; scale = 1.0, idx_cap = idx_cap)
+            trial = val_random_values(kernel, shapes, int_args; scale = 1.0, idx_cap = idx_cap, float_range = float_range)
             ok = try
                 call_args = Any[sig.kinds[a] == :scalar_int ? int_args[a] : deepcopy(trial[a]) for a in sig.args]
                 Base.invokelatest(primal_fn, call_args...)
@@ -16722,7 +17782,8 @@ function val_grow_shapes(kernel, primal_fn::Function, int_args::Dict{Symbol,Int}
         end
         idx_cap *= growth
     end
-    error("val_grow_shapes: could not find a working array size/index range up to $max_size for $(sig.name)")
+    error("val_grow_shapes: could not find a working array size/index range up to $max_size for $(sig.name) " *
+          "(every array gets the same length N, so a kernel that indexes by a product of integer arguments, `(e - 1) * nfeat + f`, needs N at or above that product: raise grow_max)")
 end
 
 # Orchestrates a full random baseline: random ints, a compiled primal probed to find safe array sizes, then
@@ -16737,8 +17798,25 @@ function val_generate_baseline(kernel, primal_expr::Expr;
                                 self_check::Bool = true, self_check_trials::Int = 2,
                                 self_check_epsilon::Float64 = 1e-6, self_check_rtol::Float64 = 1e-3,
                                 max_output_magnitude::Float64 = 1e6,
-                                divisible_by::Union{Dict{Symbol,Int},Nothing} = nothing)
+                                divisible_by::Union{Dict{Symbol,Int},Nothing} = nothing,
+                                int_pin::Union{Dict{Symbol,Int},Nothing} = nothing,
+                                float_range::Union{Dict{Symbol,Tuple{Float64,Float64}},Nothing} = nothing)
     divisible_by = divisible_by === nothing ? val_corpus_int_constraints(kernel.sig.name) : divisible_by
+# int_pin fixes the named integer arguments in every draw. int_lo and int_hi only bound a draw: the upper end is halved after each divergent
+# candidate, so a range that a kernel diverges on collapses to 1 (br_cg1d2 with 100 to 200 gave n = 1). A pinned argument is never narrowed.
+    if int_pin !== nothing
+        for a in keys(int_pin)
+            get(kernel.sig.kinds, a, :none) == :scalar_int ||
+                error("val_generate_baseline: int_pin names `$a`, which is not an integer scalar argument of $(kernel.sig.name)")
+        end
+    end
+    if float_range !== nothing
+        for (a, (lo, hi)) in float_range
+            get(kernel.sig.kinds, a, :none) in (:scalar_float, :array_float) ||
+                error("val_generate_baseline: float_range names `$a`, which is not a float argument of $(kernel.sig.name)")
+            lo <= hi || error("val_generate_baseline: float_range for `$a` has lo = $lo above hi = $hi")
+        end
+    end
     primal_fn = val_compile(primal_expr)
     obs_fn = self_check ? val_compile(val_primal_observing_expr(kernel, primal_expr)) : nothing
     tangent_fn = self_check ? val_compile(val_build_tangent(kernel)) : nothing
@@ -16751,7 +17829,7 @@ function val_generate_baseline(kernel, primal_expr::Expr;
     sizing_arg_names = Symbol[]
     if self_check
         try
-            init_expr = stade_adjoint(primal_expr; keep_push_pop = false).initstacks
+            init_expr = agen_adjoint_unrolled(primal_expr; keep_push_pop = false).initstacks
             sizing_arg_names = Symbol[a for a in init_expr.args[1].args[2:end]]
             sizing_fn = val_compile(init_expr)
         catch
@@ -16767,9 +17845,10 @@ function val_generate_baseline(kernel, primal_expr::Expr;
     cur_hi = int_hi
     for attempt in 1:attempts
         int_args = val_random_int_args(kernel.sig; lo = min(int_lo, cur_hi), hi = cur_hi, divisible_by = divisible_by)
+        int_pin === nothing || for (a, v) in int_pin; int_args[a] = v; end
         try
-            grown = val_grow_shapes(kernel, primal_fn, int_args; start = grow_start, max_size = grow_max)
-            values = val_random_values(kernel, grown.shapes, int_args; scale = scale, idx_cap = grown.idx_cap)
+            grown = val_grow_shapes(kernel, primal_fn, int_args; start = grow_start, max_size = grow_max, float_range = float_range)
+            values = val_random_values(kernel, grown.shapes, int_args; scale = scale, idx_cap = grown.idx_cap, float_range = float_range)
             if sizing_fn !== nothing
                 # same arg-source convention as val_call_adjoint's
                 # stack_extra_args: an initstacks_* parameter is an int
@@ -16801,7 +17880,8 @@ function val_generate_baseline(kernel, primal_expr::Expr;
                     cur_hi = max(1, div(cur_hi + 1, 2))
                     error("candidate baseline's own primal output is non-finite or too large " *
                           "(max|y|=$(maximum(abs.(y0); init = 0.0))) -- likely a diverging relaxation " *
-                          "under random, physically meaningless inputs")
+                          "under random, physically meaningless inputs, or an output that grows with the integer arguments by design " *
+                          "(a sum of squares over a large draw): raise max_output_magnitude")
                 end
                 f_jvp = (x, d) -> begin
                     vals = val_unflatten(kernel, int_args, values, x)
@@ -17862,7 +18942,8 @@ io_gpu_yaml_path(in_path::String) = splitext(in_path)[1] * ".gpu.yaml"
 # a minimal, hand-written YAML subset -- no external dependency. Two
 # top-level mappings: `int_args:` (bare integers) and `values:` (a
 # scalar is a bare float, a 1-D array is a flow list `[a, b, c]`, a
-# 2-D array is a block sequence of flow-list rows). Simple enough for
+# 2-D array is a block sequence of flow-list rows, an array of rank 3 or more is a
+# `shape:` flow list and a `data:` flow list in column-major order). Simple enough for
 # a user to hand-edit their own baseline file in the same shape.
 function io_write_baseline_yaml(path::String, kernel_name::Symbol, int_args::Dict, values::Dict)
     lines = String["# baseline values for kernel: $(kernel_name)", "int_args:"]
@@ -17882,7 +18963,9 @@ function io_write_baseline_yaml(path::String, kernel_name::Symbol, int_args::Dic
                 push!(lines, "    - [" * join(v[i, :], ", ") * "]")
             end
         else
-            error("io_write_baseline_yaml: unsupported array rank for $(k)")
+            push!(lines, "  $(k):")
+            push!(lines, "    shape: [" * join(size(v), ", ") * "]")
+            push!(lines, "    data: [" * join(vec(v), ", ") * "]")
         end
     end
     open(path, "w") do f
@@ -17897,11 +18980,21 @@ function io_read_baseline_yaml(path::String)
     section = :none
     pending_key = nothing
     pending_rows = Vector{Float64}[]
+    pending_shape = nothing
+    pending_data = nothing
     function flush_pending!()
         if pending_key !== nothing
-            values[pending_key] = reduce(vcat, [permutedims(r) for r in pending_rows])
+            if pending_shape !== nothing || pending_data !== nothing
+                (pending_shape !== nothing && pending_data !== nothing && isempty(pending_rows)) || error("io_read_baseline_yaml: `$(pending_key)` needs both a shape and a data list, and no matrix rows")
+                length(pending_data) == prod(pending_shape) || error("io_read_baseline_yaml: `$(pending_key)` has $(length(pending_data)) data values for the shape $(pending_shape)")
+                values[pending_key] = reshape(pending_data, pending_shape...)
+            else
+                values[pending_key] = reduce(vcat, [permutedims(r) for r in pending_rows])
+            end
             pending_key = nothing
             pending_rows = Vector{Float64}[]
+            pending_shape = nothing
+            pending_data = nothing
         end
     end
     for raw in readlines(path)
@@ -17922,6 +19015,18 @@ function io_read_baseline_yaml(path::String)
                 pending_key === nothing && error("io_read_baseline_yaml: matrix row with no preceding key: $line")
                 push!(pending_rows, [parse(Float64, strip(t)) for t in split(mrow.captures[1], ",")])
                 continue
+            end
+            if pending_key !== nothing
+                mshape = match(r"^\s+shape\s*:\s*\[(.*)\]\s*$", line)
+                if mshape !== nothing
+                    pending_shape = [parse(Int, strip(t)) for t in split(mshape.captures[1], ",")]
+                    continue
+                end
+                mdata = match(r"^\s+data\s*:\s*\[(.*)\]\s*$", line)
+                if mdata !== nothing
+                    pending_data = [parse(Float64, strip(t)) for t in split(mdata.captures[1], ",")]
+                    continue
+                end
             end
             flush_pending!()
             mkeyonly = match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$", line)
@@ -17957,7 +19062,7 @@ function stade_tangent(expr::Expr; independents::Union{Vector{Symbol},Nothing}=n
     # interface-consistency no-ops, letting a caller iterate uniformly over
     # stade_tangent/stade_adjoint/stade_hvp without special-casing tangent mode.
     kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
-    active_map = act_analyze(kernel)
+    active_map = act_varied(kernel)
     lin_plan = lin_build(kernel, active_map)
     return tgen_emit(kernel, lin_plan)
 end
@@ -17967,9 +19072,9 @@ end
 # loudly here. Also asserts every site-level 'needed' site is backed by the coarser whole-variable value_needed set
 # fuse_ii_loops relies on -- site-level must only refine it, never diverge. Returns (snap_sites, agen_sites), each
 # stage's own duplicate as its sole input. Always run -- no longer opt-in.
-function stade_site_level_tbr_check(kernel)
-    snap_sites = snap_value_needed_sites(kernel)
-    agen_sites = agen_value_needed_sites(kernel)
+function stade_site_level_tbr_check(kernel; ii_plan = :all)
+    snap_sites = snap_value_needed_sites(kernel; ii_plan = ii_plan)
+    agen_sites = agen_value_needed_sites(kernel; ii_plan = ii_plan)
     @assert keys(snap_sites) == keys(agen_sites) "site_level_tbr: snap_* and agen_* site-level analyses produced different site keys for `$(kernel.sig.name)` -- this should never happen; the two stages walked the kernel differently somewhere"
     @assert snap_sites == agen_sites "site_level_tbr: snap_* and agen_* site-level analyses DISAGREE for `$(kernel.sig.name)` -- refusing to generate code that could desync push/pop counts. The two independently-duplicated implementations have drifted; see skill-stade's site-level TBR rollout notes."
     value_needed = snap_value_needed_vars(kernel)
@@ -17991,30 +19096,1170 @@ function stade_ii_plan_check(kernel)
 end
 
 
+# ==== agen_fp_*: the fixed-point (Picard) reverse of a counted-guard loop ====
+# A counted loop `for kk = 1:maxit` whose whole body is `if rn > tol ... end` is how a solver stops on a residual without a `while`. Its adjoint is
+# one reverse sweep per forward iteration. At the fixed point every iteration is the same map, so the reverse needs one iteration's tape (the last
+# active one) and repeats the sweep until the state adjoint stops changing. agen_fp_detect finds the loop in the source, agen_fp_rewrite replaces
+# the reversed loop in the generated adjoint, agen_adjoint_fixedpoint is the entry.
+
+agen_fp_stmts(b) = b isa Expr && b.head === :block ? Any[s for s in b.args if !(s isa LineNumberNode)] : Any[b]
+
+# (var, lo, hi) of `for var = lo:hi` (or `in`), else nothing; `step` is -1 for `hi:-1:lo` as the generated reverse loops are written
+function agen_fp_header(st)
+    (st isa Expr && st.head === :for) || return nothing
+    spec = st.args[1]
+    (spec isa Expr && spec.head in (:(=), :in) && spec.args[1] isa Symbol) || return nothing
+    rng = spec.args[2]
+    (rng isa Expr && rng.head === :call && rng.args[1] === :(:)) || return nothing
+    length(rng.args) == 3 && return (var = spec.args[1], lo = rng.args[2], hi = rng.args[3], step = 1)
+    length(rng.args) == 4 && return (var = spec.args[1], lo = rng.args[4], hi = rng.args[2], step = rng.args[3])
+    return nothing
+end
+
+function agen_fp_assigned_all!(x, acc)
+    if x isa Expr
+        if x.head === :(=) || x.head in (:+=, :-=, :*=, :/=)
+            lhs = x.args[1]
+            lhs isa Symbol && push!(acc, lhs)
+            lhs isa Expr && lhs.head === :tuple && foreach(v -> v isa Symbol && push!(acc, v), lhs.args)
+        end
+        foreach(a -> agen_fp_assigned_all!(a, acc), x.args)
+    end
+    return nothing
+end
+
+# One statement as a counted-guard loop (a solve loop): `for kk = 1:hi` whose body is one `if rn > tol` with no else, with its state (the arrays the loop body
+# writes and the float scalars it carries from one iteration to the next: read before assigned, and assigned). The guard variable is not state. `before` is the
+# statement list of the same block up to this statement. Nothing when the statement does not fit.
+function agen_fp_match_solve(st, before::Vector, kinds::Dict{Symbol,Symbol})
+    h = agen_fp_header(st)
+    (h !== nothing && h.step === 1 && h.lo === 1 && h.hi isa Symbol) || return nothing
+    inner = agen_fp_stmts(st.args[2])
+    (length(inner) == 1 && inner[1] isa Expr && inner[1].head === :if && length(inner[1].args) == 2) || return nothing
+    c = inner[1].args[1]
+    (c isa Expr && c.head === :call && length(c.args) == 3 && c.args[1] in (:>, :>=) && c.args[2] isa Symbol) || return nothing
+    rn = c.args[2]; tolx = c.args[3]
+    get(kinds, rn, :none) == :scalar_float || return nothing
+    (tolx isa Number || (tolx isa Symbol && get(kinds, tolx, :none) == :scalar_float)) || return nothing
+    syms = Set{Symbol}(); agen_split_syms!(inner[1], syms)
+    h.var in syms && return nothing
+    thenblk = inner[1].args[2]
+    assigned = Set{Symbol}(); agen_fp_assigned_all!(thenblk, assigned)
+    (rn in assigned && !(tolx isa Symbol && tolx in assigned) && !(h.hi in assigned)) || return nothing
+    pre = Set{Symbol}(); agen_split_top_assigned!(before, pre)
+    rn in pre || return nothing
+    written = Set{Symbol}(); agen_split_written_arrays!(thenblk, written)
+    arrays = sort(Symbol[a for a in written if get(kinds, a, :none) == :array_float])
+    uev = Set{Symbol}(); agen_split_uev!(thenblk, Set{Symbol}(), uev)
+    scalars = sort(Symbol[v for v in assigned if v in uev && v != rn && get(kinds, v, :none) == :scalar_float])
+    (isempty(arrays) && isempty(scalars)) && return nothing
+    return (var = h.var, hi = h.hi, rn = rn, cmp = c.args[1], tol = tolx, arrays = arrays, scalars = scalars, loop = st)
+end
+
+# every solve loop of a statement list, at any depth: the walk goes through each `for` and `if`. `enclosing` is the chain of statements around the list, outermost first.
+function agen_fp_walk_solves!(stmts::Vector, enclosing::Vector, kinds::Dict{Symbol,Symbol}, out::Vector)
+    for (i, st) in enumerate(stmts)
+        st isa Expr || continue
+        if st.head === :for
+            m = agen_fp_match_solve(st, stmts[1:i-1], kinds)
+            m === nothing || push!(out, merge(m, (enclosing = Any[enclosing...],)))
+            agen_fp_walk_solves!(agen_fp_stmts(st.args[2]), Any[enclosing..., st], kinds, out)
+        elseif st.head === :if
+            agen_fp_walk_solves!(agen_fp_stmts(st.args[2]), Any[enclosing..., st], kinds, out)
+            length(st.args) == 3 && agen_fp_walk_solves!(agen_fp_stmts(st.args[3]), Any[enclosing..., st], kinds, out)
+        end
+    end
+    return nothing
+end
+
+agen_fp_count_sym(e, s::Symbol) = e === s ? 1 : e isa Expr ? sum(agen_fp_count_sym(a, s) for a in e.args; init = 0) : 0
+
+# The solve loops of a kernel with their state and their enclosing nest (`enclosing`, the loops and branches around each, outermost first; `loop` is the `for`
+# statement itself). Each carries the facts the refusal rule reads: `inside` (another solve loop encloses it), `holds` (it encloses another), `cap_elsewhere`
+# (uses of its cap outside the headers of solve loops and outside their bodies: the one-slot tape replaces every trip count of that cap).
+function agen_fp_detect(expr::Expr, kinds::Dict{Symbol,Symbol}; kernel = nothing)
+    found = Any[]
+    agen_fp_walk_solves!(agen_fp_stmts(expr.args[2]), Any[], kinds, found)
+    total = Dict{Symbol,Int}(); nhead = Dict{Symbol,Int}()
+    for d in found
+        haskey(total, d.hi) || (total[d.hi] = agen_fp_count_sym(expr.args[2], d.hi))
+        nhead[d.hi] = get(nhead, d.hi, 0) + 1
+    end
+    stale = isempty(found) ? Symbol[] : agen_fp_stale(expr, found, kinds, kernel === nothing ? parse_kernel(expr) : kernel)
+    out = Any[]
+    for d in found
+        inside = any(o -> o.loop !== d.loop && any(e -> e === o.loop, d.enclosing), found)
+        holds = any(o -> o.loop !== d.loop && any(e -> e === d.loop, o.enclosing), found)
+        inbody = sum(agen_fp_count_sym(o.loop.args[2], d.hi) for o in found if o.hi === d.hi; init = 0)
+        push!(out, merge(d, (inside = inside, holds = holds, cap_elsewhere = total[d.hi] - nhead[d.hi] - inbody, stale = stale)))
+    end
+    return out
+end
+
+# ---- the entry value of a solve's state ----
+# The reverse of a solve loop leaves its state at the last iteration's value, not at the value the loop found on entry (the unrolled reverse rolls it back through the
+# whole history, the one-slot tape keeps one iteration). A statement that reads the state before a solve loop overwrites it, and whose adjoint needs that value, would
+# read the wrong one in the reverse. Scalars that an enclosing loop assigns are restored to their end-of-iteration value by the generated adjoint; arrays are not.
+
+# the value of `v` in the expression `e` is needed by the adjoint of the assignment whose right-hand side is `e` (act: the active variables). A sum, a difference and a
+# product or quotient with inactive factors pass the derivative through without reading the value; any other use reads it.
+function agen_fp_need(e, v::Symbol, act::Dict{Symbol,Bool})
+    e isa Expr || return false
+    isact(x) = (syms = Set{Symbol}(); agen_split_syms!(x, syms); any(a -> get(act, a, false), syms))
+    has(x) = agen_fp_count_sym(x, v) > 0
+    if e.head === :call && e.args[1] isa Symbol
+        op = e.args[1]; args = e.args[2:end]
+        any(a -> agen_fp_need(a, v, act), args) && return true
+        if op in (:+, :-)
+            return false
+        elseif op === :*
+            for (i, a) in enumerate(args)
+                has(a) && any(j -> j != i && isact(args[j]), eachindex(args)) && return true
+            end
+            return false
+        elseif op === :/ && length(args) == 2
+            has(args[2]) && (isact(args[1]) || isact(args[2])) && return true
+            has(args[1]) && isact(args[2]) && return true
+            return false
+        else
+            return any(has, args) && any(isact, args)
+        end
+    end
+    e.head === :ref && return false
+    return any(a -> agen_fp_need(a, v, act), e.args)
+end
+
+# is the value of v read by the assignment `st` and needed by its adjoint? A self-update (`x = ... x ...`, `u[i] = ... u[i] ...`) is exempt: the generated adjoint saves
+# the old value at the assignment itself.
+function agen_fp_stale_assign(st, v::Symbol, act::Dict{Symbol,Bool})
+    lhs = st.args[1]; rhs = st.args[2]
+    base = lhs isa Symbol ? lhs : (lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol ? lhs.args[1] : nothing)
+    (base === nothing || !get(act, base, false)) && return false
+    base === v && lhs isa Symbol && return false
+    if base === v
+        rhs = agen_fp_subst_ref(rhs, lhs)
+    end
+    return agen_fp_need(rhs, v, act)
+end
+
+agen_fp_subst_ref(e, r) = e == r ? 0 : e isa Expr ? Expr(e.head, Any[agen_fp_subst_ref(a, r) for a in e.args]...) : e
+
+# `after` is the set of states that a solve loop overwrites later on a path from the end of `stmts`; returns the set at the start of `stmts` and records in `hits` each
+# state a statement reads (value needed) while a solve loop that overwrites it follows. A plain assignment to a scalar ends the path for that scalar.
+function agen_fp_stale_scan!(stmts::Vector, after::Set{Symbol}, ctx, hits::Set{Symbol}, record::Bool)
+    R = copy(after)
+    for st in reverse(stmts)
+        st isa Expr || continue
+        di = findfirst(o -> o.loop === st, ctx.dets)
+        if di !== nothing
+            own = Set{Symbol}(vcat(ctx.dets[di].arrays, ctx.dets[di].scalars))
+            if record
+                for a in agen_fp_stmts(st.args[2]), x in agen_fp_flat_assigns(a)
+                    for v in R
+                        v in own || agen_fp_stale_assign(x, v, ctx.act) && push!(hits, v)
+                    end
+                end
+            end
+            union!(R, own)
+        elseif st.head === :for
+            body = agen_fp_stmts(st.args[2])
+            R0 = agen_fp_stale_scan!(body, R, ctx, hits, false)
+            wrap = Set{Symbol}(v for v in R0 if get(ctx.kinds, v, :none) == :array_float)
+            R1 = agen_fp_stale_scan!(body, union(R, wrap), ctx, hits, record)
+            union!(R, R1)
+        elseif st.head === :if
+            Rt = agen_fp_stale_scan!(agen_fp_stmts(st.args[2]), R, ctx, hits, record)
+            Re = length(st.args) == 3 ? agen_fp_stale_scan!(agen_fp_stmts(st.args[3]), R, ctx, hits, record) : R
+            R = union(Rt, Re)
+        elseif st.head === :(=)
+            if record
+                for v in R
+                    agen_fp_stale_assign(st, v, ctx.act) && push!(hits, v)
+                end
+            end
+            lhs = st.args[1]
+            lhs isa Symbol && get(ctx.kinds, lhs, :none) == :scalar_float && delete!(R, lhs)
+        end
+    end
+    return R
+end
+
+# every assignment inside a statement (any depth)
+function agen_fp_flat_assigns(e)
+    out = Any[]
+    function walk(x)
+        x isa Expr || return nothing
+        x.head === :(=) && push!(out, x)
+        foreach(walk, x.args)
+        return nothing
+    end
+    walk(e)
+    return out
+end
+
+function agen_fp_stale(expr::Expr, dets::Vector, kinds::Dict{Symbol,Symbol}, kernel)
+    ctx = (dets = dets, kinds = kinds, act = act_analyze(kernel))
+    hits = Set{Symbol}()
+    agen_fp_stale_scan!(agen_fp_stmts(expr.args[2]), Set{Symbol}(), ctx, hits, true)
+    return sort(collect(hits))
+end
+
+# `__oldb_N = <adjoint of a state>` is how the generated reverse of an overwrite reads the adjoint it consumes. After each one, the square of what it read
+# is added to `target`: the squared norm of the state adjoint one sweep consumed. Elements the loop never writes (a boundary layer) are never consumed.
+# Returns the statement with the additions and the number of additions made.
+function agen_fp_instrument(x, names::Set{Symbol}, target::Symbol)
+    n = Ref(0)
+    function walk(e)
+        e isa Expr || return e
+        if e.head === :block
+            out = Any[]
+            for st in e.args
+                push!(out, walk(st))
+                if st isa Expr && st.head === :(=) && st.args[1] isa Symbol && startswith(string(st.args[1]), "__oldb_")
+                    rhs = st.args[2]
+                    base = rhs isa Symbol ? rhs : (rhs isa Expr && rhs.head === :ref ? rhs.args[1] : nothing)
+                    if base in names
+                        push!(out, :($target = $target + $(st.args[1]) * $(st.args[1])))
+                        n[] += 1
+                    end
+                end
+            end
+            return Expr(:block, out...)
+        end
+        return Expr(e.head, Any[walk(a) for a in e.args]...)
+    end
+    return (walk(x), n[])
+end
+
+# the statements of `pre` (in order) that the symbols of `cond` depend on
+function agen_fp_slice(pre, cond)
+    need = Set{Symbol}(); agen_split_syms!(cond, need)
+    keep = falses(length(pre))
+    for j in length(pre):-1:1
+        st = pre[j]
+        if st isa Expr && st.head === :(=) && st.args[1] isa Symbol && st.args[1] in need
+            keep[j] = true
+            agen_split_syms!(st.args[2], need)
+        end
+    end
+    return Any[pre[j] for j in 1:length(pre) if keep[j]]
+end
+
+# Replaces the reversed counted loop of the generated adjoint by the fixed-point reverse. `init` is the initstacks function, which gains the
+# diagnostics array `fp_info` (last active iteration, sweeps, final over first consumed norm, forward-not-converged flag, adjoint-not-converged flag);
+# the adjoint takes it as its last argument.
+function agen_fp_rewrite(adj::Expr, init::Expr, det)
+    call = adj.args[1]
+    stmts = Any[s for s in adj.args[2].args if !(s isa LineNumberNode)]
+    pos = findall(st -> (h = agen_fp_header(st); h !== nothing && h.step == -1 && h.var === det.var && h.hi == det.hi && h.lo == 1), stmts)
+    length(pos) == 1 || error("agen_adjoint_fixedpoint: the reversed loop over `$(det.var)` was found $(length(pos)) times in the generated adjoint")
+    rev = stmts[pos[1]]
+    rbody = agen_fp_stmts(rev.args[2])
+    lastst = rbody[end]
+    (lastst isa Expr && lastst.head === :if && length(lastst.args) == 2) || error("agen_adjoint_fixedpoint: the reversed loop over `$(det.var)` does not end in the branch of the guard")
+    pre = rbody[1:end-1]; then = agen_fp_stmts(lastst.args[2]); cond = lastst.args[1]
+    argset = Set{Symbol}(a isa Symbol ? a : a.args[1] for a in call.args[2:end])
+    syms = Set{Symbol}(); agen_split_syms!(adj.args[2], syms)
+    arrays_b = Symbol[agen_shadow(a) for a in det.arrays if agen_shadow(a) in argset]
+    scalars_b = Symbol[agen_shadow(v) for v in det.scalars if agen_shadow(v) in syms]
+    names = Set{Symbol}(vcat(arrays_b, scalars_b))
+    isempty(names) && error("agen_adjoint_fixedpoint: no state of the loop over `$(det.var)` is active, there is no state adjoint to iterate")
+    (then_i, count) = agen_fp_instrument(Expr(:block, then...), names, :__fp_cn)
+    count > 0 || error("agen_adjoint_fixedpoint: the reverse of the loop over `$(det.var)` never consumes a state adjoint (the loop accumulates and does not overwrite), so there is no fixed point to iterate")
+    then_s = agen_fp_stmts(then_i)
+    sub = Dict{Symbol,Any}(det.var => :__fp_k)
+    scan_pre = Any[agen_substitute_vars(x, sub) for x in agen_fp_slice(pre, cond)]
+    cond_k = agen_substitute_vars(cond, sub)
+    kk = det.var; hi = det.hi; tolx = det.tol; rn = det.rn
+    fwd_flag = Expr(:call, det.cmp, rn, tolx)
+    kname = call.args[1]
+    msg = agen_fp_unsettled_message(kname)
+    # a loop that ran to its cap is not at a fixed point: its reverse is the original one, every iteration. A converged loop gets the sweeps.
+    new = agen_fp_stmts(quote
+        fp_info[1] = 0.0
+        fp_info[2] = 0.0
+        fp_info[3] = 0.0
+        fp_info[4] = 0.0
+        fp_info[5] = 0.0
+        __fp_cut = 0
+        __fp_go = 0
+        if $fwd_flag
+            __fp_cut = 1
+            fp_info[4] = 1.0
+        end
+        if __fp_cut == 0
+            __fp_last = 0
+            for __fp_k = 1:$hi
+                $(scan_pre...)
+                if $cond_k
+                    __fp_last = __fp_k
+                end
+            end
+            __fp_cn = 0.0
+            __fp_c0 = 0.0
+            __fp_sw = 0
+            __fp_go = 1
+            if __fp_last == 0
+                __fp_go = 0
+            end
+            for __fp_s = 1:$hi
+                if __fp_go == 1
+                    __fp_cn = 0.0
+                    $kk = __fp_last
+                    $(pre...)
+                    $(then_s...)
+                    if __fp_sw == 0
+                        __fp_c0 = __fp_cn
+                    end
+                    __fp_sw = __fp_sw + 1
+                    if __fp_cn <= $tolx * __fp_c0
+                        __fp_go = 0
+                    end
+                end
+            end
+            fp_info[1] = __fp_last
+            fp_info[2] = __fp_sw
+            if __fp_c0 > 0.0
+                fp_info[3] = __fp_cn / __fp_c0
+            end
+            fp_info[5] = __fp_go
+        else
+            $rev
+        end
+        if __fp_go == 1
+            error($msg)
+        end
+    end)
+    out = Any[stmts[1:pos[1]-1]; new; stmts[pos[1]+1:end]]
+    adj2 = Expr(:function, Expr(:call, call.args..., :fp_info), Expr(:block, out...))
+    ib = Any[s for s in init.args[2].args if !(s isa LineNumberNode)]
+    ret = ib[end]
+    (ret isa Expr && ret.head === :return) || error("agen_adjoint_fixedpoint: initstacks does not end in a return")
+    items = ret.args[1] isa Expr && ret.args[1].head === :tuple ? Any[ret.args[1].args...] : Any[ret.args[1]]
+    init2 = Expr(:function, init.args[1], Expr(:block, ib[1:end-1]..., :(fp_info = Vector{Float64}(undef, 5)), Expr(:return, Expr(:tuple, items..., :fp_info))))
+    return (adjoint = adj2, initstacks = init2)
+end
+
+# ---- the one-slot tape of the fixed-point adjoint ----
+# The sweeps of one instance of a solve loop (one execution of it, at one point of its enclosing nest) read the tape of the last active iteration only, so the forward
+# loop writes every iteration to the same slot: the counter of the solve loop leaves the tape positions and its trip count leaves the stack sizes, the enclosing
+# counters stay. That gives one slot per instance, at any depth. A loop that stopped on its cap has no tape of the earlier iterations: it raises.
+
+# Integer literal arithmetic the substitution leaves behind: 0 * x, x + 0, 1 * x, (1 - 1), max(0, 1).
+function agen_fp_fold(e)
+    e isa Expr && e.head === :call && length(e.args) == 3 && e.args[1] in (:+, :-, :*, :max) || return e
+    op, x, y = e.args[1], e.args[2], e.args[3]
+    (x isa Integer && y isa Integer) && return op === :+ ? x + y : op === :- ? x - y : op === :* ? x * y : max(x, y)
+    op === :max && return e
+    op === :+ && x isa Integer && x == 0 && return y
+    (op === :+ || op === :-) && y isa Integer && y == 0 && return x
+    op === :* && ((x isa Integer && x == 0) || (y isa Integer && y == 0)) && return 0
+    op === :* && x isa Integer && x == 1 && return y
+    op === :* && y isa Integer && y == 1 && return x
+    return e
+end
+
+# The trip count of `for kk = 1:hi` as the generator writes it: `div(hi - 1, 1) + 1`, alone, inside `max(0, .)` or hoisted into a temporary.
+agen_fp_trip(hi) = :(div($hi - 1, 1) + 1)
+
+# Replaces each trip count in `trips` by 1 and, when `kk_on`, the counter `kk` by 1; folds the arithmetic along the changed paths only.
+function agen_fp_slot_walk(e, trips::Vector, kk::Symbol, kk_on::Bool)
+    kk_on && e === kk && return (1, true)
+    e isa Expr && any(t -> e == t, trips) && return (1, true)
+    e isa Expr || return (e, false)
+    changed = false
+    args = Any[]
+    for a in e.args
+        (na, ch) = agen_fp_slot_walk(a, trips, kk, kk_on)
+        push!(args, na); changed |= ch
+    end
+    changed || return (e, false)
+    return (agen_fp_fold(Expr(e.head, args...)), true)
+end
+
+agen_fp_slot(e, trips::Vector, kk::Symbol, kk_on::Bool) = agen_fp_slot_walk(e, trips, kk, kk_on)[1]
+
+# a statement the generator wrote for the tape: an index assignment or a store into a stack
+agen_fp_is_tape_stmt(s) = s isa Expr && s.head === :(=) &&
+    ((s.args[1] isa Symbol && (startswith(string(s.args[1]), "__idx_") || startswith(string(s.args[1]), "__icse_"))) ||
+     (s.args[1] isa Expr && s.args[1].head === :ref && s.args[1].args[1] isa Symbol && (endswith(string(s.args[1].args[1]), "_stack") || endswith(string(s.args[1].args[1]), "_stack_d"))))
+
+function agen_fp_uses(x, name::Symbol)
+    syms = Set{Symbol}(); agen_split_syms!(x, syms)
+    return name in syms
+end
+
+# the definitions of the tape-index temporaries (`__icse_N = ...`) of a statement tree; a name defined twice with different text is an error
+function agen_fp_collect_defs!(e, defs::Dict{Symbol,Any})
+    e isa Expr || return nothing
+    if e.head === :(=) && e.args[1] isa Symbol && startswith(string(e.args[1]), "__icse_")
+        haskey(defs, e.args[1]) && defs[e.args[1]] != e.args[2] && error("agen_adjoint_fixedpoint: the index temporary `$(e.args[1])` is defined twice")
+        defs[e.args[1]] = e.args[2]
+    end
+    foreach(a -> agen_fp_collect_defs!(a, defs), e.args)
+    return nothing
+end
+
+# `e` with every tape-index temporary replaced by its definition, until none is left
+function agen_fp_inline(e, defs::Dict{Symbol,Any}, depth::Int = 0)
+    depth > 64 && error("agen_adjoint_fixedpoint: the index temporaries refer to each other too deeply")
+    e isa Symbol && haskey(defs, e) && return agen_fp_inline(defs[e], defs, depth + 1)
+    e isa Expr || return e
+    return Expr(e.head, Any[agen_fp_inline(a, defs, depth + 1) for a in e.args]...)
+end
+
+# every `for` statement of a tree that satisfies `pred`, in program order (never inside a match)
+function agen_fp_find_loops!(e, pred, out::Vector)
+    e isa Expr || return nothing
+    if e.head === :for && pred(e)
+        push!(out, e)
+        return nothing
+    end
+    foreach(a -> agen_fp_find_loops!(a, pred, out), e.args)
+    return nothing
+end
+
+# `e` with the statement `target` (found by identity) replaced by the statements `repl`
+function agen_fp_splice(e, target, repl::Vector)
+    e isa Expr || return e
+    args = Any[]; changed = false
+    for a in e.args
+        if a === target
+            append!(args, repl); changed = true
+        else
+            na = agen_fp_splice(a, target, repl)
+            push!(args, na); changed |= na !== a
+        end
+    end
+    return changed ? Expr(e.head, args...) : e
+end
+
+# The forward solve loop of the unrolled adjoint becomes
+#   bstack[E] = 0;  for kk = 1:hi; if cond; body; tape writes; bstack[E] = kk; end; end
+# where E is the instance's slot. The flag stores of the else branch and the writes after the guard are gone (an iteration after the last active one writes nothing),
+# and the branch stack holds, for each instance, the iterations that ran. Returns the statements that replace the loop, the name of the branch stack and E.
+function agen_fp_one_slot_forward(floop::Expr, det, trips::Vector, defs::Dict{Symbol,Any})
+    kk = det.var
+    stmts = agen_fp_stmts(floop.args[2])
+    (!isempty(stmts) && stmts[1] isa Expr && stmts[1].head === :if && length(stmts[1].args) == 3 && count(s -> s isa Expr && s.head === :if, stmts) == 1) ||
+        error("agen_adjoint_fixedpoint: the forward loop over `$kk` is not one guard with an else branch followed by tape writes")
+    ifs = stmts[1]; post = stmts[2:end]
+    all(agen_fp_is_tape_stmt, post) || error("agen_adjoint_fixedpoint: the forward loop over `$kk` holds a statement after the guard that is not a tape write")
+    els = agen_fp_stmts(ifs.args[3])
+    stores = [s for s in els if s isa Expr && s.head === :(=) && s.args[1] isa Expr && s.args[1].head === :ref]
+    (length(stores) == 1 && stores[1].args[2] == 0 && all(agen_fp_is_tape_stmt, els)) ||
+        error("agen_adjoint_fixedpoint: the else branch of the guard in the loop over `$kk` is not one branch-flag store")
+    bstack = stores[1].args[1].args[1]
+    then = agen_fp_stmts(ifs.args[2])
+    flag = findall(s -> s isa Expr && s.head === :(=) && s.args[1] isa Expr && s.args[1].head === :ref && s.args[1].args[1] === bstack, then)
+    length(flag) == 1 || error("agen_adjoint_fixedpoint: the guard of the loop over `$kk` records its branch flag $(length(flag)) times")
+    body = Any[agen_fp_slot(s, trips, kk, true) for s in Any[then; post]]
+    idx = body[flag[1]].args[1].args[2]
+    idxdef = idx
+    if idx isa Symbol
+        j = findfirst(s -> s isa Expr && s.head === :(=) && s.args[1] === idx, body)
+        j === nothing && error("agen_adjoint_fixedpoint: the branch-flag index `$idx` of the loop over `$kk` is not assigned in the guard")
+        idxdef = body[j].args[2]
+    end
+    ldefs = Dict{Symbol,Any}(k => agen_fp_slot(v, trips, kk, true) for (k, v) in defs)
+    agen_fp_collect_defs!(Expr(:block, body...), ldefs)
+    E = agen_fp_inline(idxdef, ldefs)
+    agen_fp_uses(E, kk) && error("agen_adjoint_fixedpoint: the slot of the loop over `$kk` still depends on its counter")
+    body[flag[1]] = :($bstack[$idx] = $kk)
+    any(s -> agen_fp_uses(s, bstack) && !(s === body[flag[1]]), body) && error("agen_adjoint_fixedpoint: the branch stack `$bstack` is used in the guard besides its flag")
+    guard = Expr(:if, ifs.args[1], Expr(:block, body...))
+    return (Any[:($bstack[$E] = 0), Expr(:for, floop.args[1], Expr(:block, guard))], bstack, E)
+end
+
+function agen_fp_cutoff_message(name)
+    return "$(name): the loop stopped on its cap before the residual reached the tolerance, there is no fixed point to differentiate (raise the cap or the tolerance, or use keep_push_pop = true for the derivative of the iterations that ran)"
+end
+
+# the sweeps of one instance, in place of its reversed solve loop: a list of statements (see agen_fp_rewrite_one_slot)
+function agen_fp_sweeps(rev::Expr, det, trips::Vector, bstack::Symbol, E, adjargs::Set{Symbol}, adjsyms::Set{Symbol}; hvp::Bool = false)
+    kk = det.var; hi = det.hi; tolx = det.tol
+    rbody = agen_fp_stmts(rev.args[2])
+    lastst = rbody[end]
+    (lastst isa Expr && lastst.head === :if && length(lastst.args) == 2) || error("agen_adjoint_fixedpoint: the reversed loop over `$kk` does not end in the branch of the guard")
+    pre = rbody[1:end-1]; then = agen_fp_stmts(lastst.args[2]); cond = lastst.args[1]
+    # the reads of the branch flag only feed the test of the guard: the sweeps run the last active iteration, so they need neither
+    sl = agen_fp_slice(pre, cond)
+    # decided from the last statement to the first: an index stays when a statement that stays reads it (so a chain of indices stays whole)
+    keep = trues(length(pre))
+    for j in length(pre):-1:1
+        st = pre[j]
+        any(t -> t === st, sl) || continue
+        lhs = st.args[1]
+        later = Any[Any[pre[i] for i in j+1:length(pre) if keep[i]]..., then...]
+        (agen_fp_uses(st, bstack) || !(lhs isa Symbol && any(t -> agen_fp_uses(t, lhs), later))) && (keep[j] = false)
+    end
+    pre_rest = Any[pre[j] for j in eachindex(pre) if keep[j]]
+    arrays_b = Symbol[agen_shadow(a) for a in det.arrays if agen_shadow(a) in adjargs]
+    scalars_b = Symbol[agen_shadow(v) for v in det.scalars if agen_shadow(v) in adjsyms]
+    names = Set{Symbol}(vcat(arrays_b, scalars_b))
+    isempty(names) && error("agen_adjoint_fixedpoint: no state of the loop over `$kk` is active, there is no state adjoint to iterate")
+    # an HVP iterates the state adjoint and its tangent: the stop rule reads both
+    hvp && union!(names, Symbol[tgen_shadow(n) for n in names if tgen_shadow(n) in adjargs || tgen_shadow(n) in adjsyms])
+    (then_i, count) = agen_fp_instrument(Expr(:block, then...), names, :__fp_cn)
+    count > 0 || error("agen_adjoint_fixedpoint: the reverse of the loop over `$kk` never consumes a state adjoint (the loop accumulates and does not overwrite), so there is no fixed point to iterate")
+    sweep = Any[agen_fp_slot(x, trips, kk, true) for x in Any[pre_rest; agen_fp_stmts(then_i)]]
+    any(s -> agen_fp_uses(s, bstack), sweep) && error("agen_adjoint_fixedpoint: the sweeps of the loop over `$kk` still read the branch stack")
+    return agen_fp_stmts(quote
+        __fp_cnt = $bstack[$E]
+        if __fp_ncut == 0
+            __fp_cn = 0.0
+            __fp_c0 = 0.0
+            __fp_sw = 0
+            __fp_go = 0
+            if __fp_cnt > 0
+                __fp_go = 1
+            end
+            for __fp_s = 1:$hi
+                if __fp_go == 1
+                    __fp_cn = 0.0
+                    $(sweep...)
+                    if __fp_sw == 0
+                        __fp_c0 = __fp_cn
+                    end
+                    __fp_sw = __fp_sw + 1
+                    if __fp_cn <= $tolx * __fp_c0
+                        __fp_go = 0
+                    end
+                end
+            end
+            __fp_iters = __fp_iters + __fp_cnt
+            if __fp_sw > __fp_maxsw
+                __fp_maxsw = __fp_sw
+            end
+            if __fp_c0 > 0.0
+                __fp_r = __fp_cn / __fp_c0
+                if __fp_r > __fp_maxr
+                    __fp_maxr = __fp_r
+                end
+            end
+            if __fp_go == 1
+                __fp_unset = __fp_unset + 1
+            end
+        end
+    end)
+end
+
+# The fixed-point adjoint with the one-slot tape, from the unrolled adjoint `adj` and its `initstacks` and the solve loops `dets` of the source (agen_fp_detect).
+# For each solve loop: the forward loop keeps one slot per instance, the reversed loop is replaced where it stands by the sweeps of its instance. Counters of the
+# function (all host scalars): __fp_ncut instances cut off (the guard still open after the loop, hi >= 1), __fp_iters iterations that ran, __fp_maxsw most sweeps in
+# one instance, __fp_maxr worst final over first norm, __fp_unset instances whose sweeps did not settle. Every raise is a top-level statement: the cut-off one right
+# after the forward statement that holds the last solve loop, the other one before the return.
+function agen_fp_rewrite_one_slot(adj::Expr, init::Expr, dets::Vector; hvp::Bool = false)
+    call = adj.args[1]
+    stmts = Any[s for s in adj.args[2].args if !(s isa LineNumberNode)]
+    trips = Any[agen_fp_trip(hi) for hi in unique(Symbol[d.hi for d in dets])]
+    body = Expr(:block, stmts...)
+    # the forward and the reversed loops of every solve: the i-th solve of the source is the i-th forward loop and the i-th from the end of the reversed ones
+    fwd = Any[]; rev = Any[]
+    for d in dets
+        agen_fp_find_loops!(body, e -> (h = agen_fp_header(e); h !== nothing && h.step === 1 && h.var === d.var && h.hi == d.hi && h.lo == 1), fwd)
+    end
+    for d in dets
+        agen_fp_find_loops!(body, e -> (h = agen_fp_header(e); h !== nothing && h.step == -1 && h.var === d.var && h.hi == d.hi && h.lo == 1), rev)
+    end
+    fwd = unique(e -> objectid(e), fwd); rev = unique(e -> objectid(e), rev)
+    function order(loops)
+        pos = Dict{UInt,Int}(); n = Ref(0)
+        function walk(e)
+            e isa Expr || return nothing
+            any(l -> l === e, loops) && (pos[objectid(e)] = (n[] += 1))
+            foreach(walk, e.args)
+            return nothing
+        end
+        walk(body)
+        return sort(loops, by = l -> pos[objectid(l)])
+    end
+    fwd = order(fwd); rev = reverse(order(rev))
+    (length(fwd) == length(dets) && length(rev) == length(dets)) || error("agen_adjoint_fixedpoint: the source has $(length(dets)) solve loops, the generated adjoint $(length(fwd)) forward and $(length(rev)) reversed loops over their counters")
+    # the counter of a solve is read only inside its own loops
+    solve_loops = vcat(fwd, rev)
+    function counter_outside(e, v)
+        e === v && return true
+        e isa Expr || return false
+        (e.head === :for && any(l -> l === e, solve_loops)) && return false
+        return any(a -> counter_outside(a, v), e.args)
+    end
+    for d in dets
+        counter_outside(body, d.var) && error("agen_adjoint_fixedpoint: the counter `$(d.var)` of the loop is used outside the loop in the generated adjoint")
+    end
+    defs = Dict{Symbol,Any}(); agen_fp_collect_defs!(body, defs)
+    argset = Set{Symbol}(a isa Symbol ? a : a.args[1] for a in call.args[2:end])
+    syms = Set{Symbol}(); agen_split_syms!(adj.args[2], syms)
+    newbody = body
+    cuts = Any[]
+    bstacks = Symbol[]
+    for (i, d) in enumerate(dets)
+        (repl, bstack, E) = agen_fp_one_slot_forward(fwd[i], d, trips, defs)
+        push!(bstacks, bstack)
+        cut = :(if $(d.hi) >= 1
+                    if $(Expr(:call, d.cmp, d.rn, d.tol))
+                        __fp_ncut = __fp_ncut + 1
+                    end
+                end)
+        push!(cuts, cut)
+        newbody = agen_fp_splice(newbody, fwd[i], Any[repl..., cut])
+        sw = agen_fp_sweeps(rev[i], d, trips, bstack, E, argset, syms; hvp = hvp)
+        newbody = agen_fp_splice(newbody, rev[i], sw)
+    end
+    # the top-level statement that holds the last forward solve loop; every statement keeps its tape positions with the trip counts replaced
+    nst = agen_fp_stmts(newbody)
+    last_fwd = maximum(i for (i, st) in enumerate(nst) if any(c -> agen_fp_contains(st, c), cuts))
+    out = Any[agen_fp_slot(st, trips, :__fp_none, false) for st in nst]
+    msg = agen_fp_unsettled_message(call.args[1]); msgcut = agen_fp_cutoff_message(call.args[1])
+    start = agen_fp_stmts(quote
+        fp_info[1] = 0.0
+        fp_info[2] = 0.0
+        fp_info[3] = 0.0
+        fp_info[4] = 0.0
+        fp_info[5] = 0.0
+        __fp_ncut = 0
+        __fp_iters = 0
+        __fp_maxsw = 0
+        __fp_maxr = 0.0
+        __fp_unset = 0
+    end)
+    raise_cut = agen_fp_stmts(quote
+        fp_info[4] = __fp_ncut
+        if __fp_ncut > 0
+            fp_info[5] = 2.0
+        end
+        if __fp_ncut > 0
+            error($msgcut)
+        end
+    end)
+    raise_end = agen_fp_stmts(quote
+        fp_info[1] = __fp_iters
+        fp_info[2] = __fp_maxsw
+        fp_info[3] = __fp_maxr
+        if __fp_unset > 0
+            fp_info[5] = 1.0
+        end
+        if __fp_unset > 0
+            error($msg)
+        end
+    end)
+    (out[end] isa Expr && out[end].head === :return) || error("agen_adjoint_fixedpoint: the generated adjoint does not end in a return")
+    final = Any[start...; out[1:last_fwd]; raise_cut; out[last_fwd+1:end-1]; raise_end; out[end]]
+    adj2 = Expr(:function, Expr(:call, call.args..., :fp_info), Expr(:block, final...))
+    ib = Any[s for s in init.args[2].args if !(s isa LineNumberNode)]
+    ret = ib[end]
+    (ret isa Expr && ret.head === :return) || error("agen_adjoint_fixedpoint: initstacks does not end in a return")
+    items = ret.args[1] isa Expr && ret.args[1].head === :tuple ? Any[ret.args[1].args...] : Any[ret.args[1]]
+    body_i = Any[agen_fp_slot(st, trips, :__fp_none, false) for st in ib[1:end-1]]
+    init2 = Expr(:function, init.args[1], Expr(:block, body_i..., :(fp_info = Vector{Float64}(undef, 5)), Expr(:return, Expr(:tuple, items..., :fp_info))))
+    return (adjoint = adj2, initstacks = init2)
+end
+
+agen_fp_contains(e, target) = e === target || (e isa Expr && any(a -> agen_fp_contains(a, target), e.args))
+
+# ---- the converged value of the arrays a solve loop writes ----
+# The unrolled reverse restores, at each write of an array inside the guard, the value the write replaced; the one-slot tape keeps those values for the last iteration
+# only, n per instance. When every read of the array in the guard sees an iterate (before the first write of the body, or after the last), the sweeps may read the array as
+# the loop left it: at the fixed point the iterates agree to within the last residual, so the adjoint is the one at the converged state. Those saves are then not taken,
+# at the site-level decision, and the stack, its size and its restores go with them. It holds only if the reverse leaves the array as the loop left it (a later write that is
+# not saved, or one inside another solve loop, would change it first), and that is checked on the sites that survive the remat and asnap passes.
+
+# a solve loop of the kernel (kernel form) as the detected loop `d` describes it: `for kk = 1:hi` holding one `if` with no else
+function agen_fp_kis_solve(st, d)
+    (st.kind == :for && st.var === d.var && st.lo == 1 && st.hi == d.hi && st.step == 1) || return false
+    return length(st.body) == 1 && st.body[1].kind == :if && isempty(st.body[1].els)
+end
+
+# the solve loops of the kernel in program order, each with the index of the top-level statement that holds it and, when a loop encloses it, `lchain`: the (block, index)
+# pairs from the body of the innermost enclosing loop down to the block that holds the solve (each `if` between them adds a block); a solve body is not searched
+function agen_fp_ksolves!(body, top::Int, dets, out::Vector, chain = nothing, isfor::Bool = false)
+    for (idx, st) in enumerate(body)
+        t = top == 0 ? idx : top
+        base = isfor ? Any[] : chain
+        cur = base === nothing ? nothing : vcat(base, Any[(body, idx)])
+        if st.kind == :for
+            if any(d -> agen_fp_kis_solve(st, d), dets)
+                push!(out, (stmt = st, top = t, lchain = cur))
+            else
+                agen_fp_ksolves!(st.body, t, dets, out, Any[], true)
+            end
+        elseif st.kind == :if
+            agen_fp_ksolves!(st.then, t, dets, out, cur, false)
+            agen_fp_ksolves!(st.els, t, dets, out, cur, false)
+        elseif st.kind == :while
+            agen_fp_ksolves!(st.body, t, dets, out, cur, false)
+        end
+    end
+    return out
+end
+
+# the statement reads the array `A` anywhere: right-hand side, subscripts of the target, loop bounds, condition (an unknown statement counts as a read)
+function agen_fp_kreads(st, A::Symbol)
+    if st.kind == :assign
+        sub = st.lhs isa Expr ? sum(agen_asnap_count_refs(a, A) for a in st.lhs.args[2:end]; init = 0) : 0
+        return sub > 0 || agen_asnap_count_refs(st.rhs, A) > 0
+    elseif st.kind == :for
+        return any(e -> agen_asnap_count_refs(e, A) > 0, (st.lo, st.hi, st.step)) || any(s -> agen_fp_kreads(s, A), st.body)
+    elseif st.kind == :if
+        return agen_asnap_count_refs(st.cond, A) > 0 || any(s -> agen_fp_kreads(s, A), st.then) || any(s -> agen_fp_kreads(s, A), st.els)
+    end
+    return true
+end
+
+# every read of `A` in the top-level statements `then` of a guard is in a statement that does not write it and lies before the first or after the last statement
+# that writes it (the array holds an iterate at every read); false when the guard does not write it
+function agen_fp_iterate_reads_ok(then::Vector, A::Symbol, kinds)
+    ws = [j for j in eachindex(then) if A in agen_asnap_written_arrays!([then[j]], Set{Symbol}(), kinds)]
+    isempty(ws) && return false
+    for j in eachindex(then)
+        agen_fp_kreads(then[j], A) || continue
+        (j in ws || (j > first(ws) && j < last(ws))) && return false
+    end
+    return true
+end
+
+# The arrays of the solve loops that can read the converged state: (solve, array, keys of the write sites inside the guard, top-level index of the loop's statement).
+# Only an array with a save still pending at one of those sites; `[]` when the kernel's solve loops do not match the detected ones one for one.
+function agen_fp_converged_cands(kernel, dets, sites)
+    kinds = kernel.sig.kinds
+    sol = agen_fp_ksolves!(kernel.body, 0, dets, Any[])
+    (length(sol) == length(dets) && all(j -> agen_fp_kis_solve(sol[j].stmt, dets[j]), eachindex(dets))) || return Any[]
+    cands = Any[]
+    for (j, s) in enumerate(sol)
+        then = s.stmt.body[1].then
+        for A in sort(collect(agen_asnap_written_arrays!(then, Set{Symbol}(), kinds)); by = string)
+            agen_fp_iterate_reads_ok(then, A, kinds) || continue
+            keys = agen_asnap_write_keys!(then, A, Any[])
+            any(k -> get(sites, k, false) === true, keys) || continue
+            push!(cands, (solve = j, array = A, keys = keys, top = s.top, lchain = s.lchain, then = then))
+        end
+    end
+    return cands
+end
+
+# the write sites of `A` in `body[rng]`: (key, inside a solve loop)
+function agen_fp_collect_writes!(body, rng, A::Symbol, insolve::Bool, dets, out::Vector)
+    for idx in rng
+        st = body[idx]
+        if st.kind == :assign
+            st.lhs isa Expr && st.lhs.head == :ref && st.lhs.args[1] == A && push!(out, (agen_site_key(body, idx), insolve))
+        elseif st.kind == :for
+            agen_fp_collect_writes!(st.body, eachindex(st.body), A, insolve || any(d -> agen_fp_kis_solve(st, d), dets), dets, out)
+        elseif st.kind == :while
+            agen_fp_collect_writes!(st.body, eachindex(st.body), A, insolve, dets, out)
+        elseif st.kind == :if
+            agen_fp_collect_writes!(st.then, eachindex(st.then), A, insolve, dets, out)
+            agen_fp_collect_writes!(st.els, eachindex(st.els), A, insolve, dets, out)
+        end
+    end
+    return out
+end
+
+# the scalars assigned, and the loop variables, anywhere in a kernel-form body
+function agen_fp_kassigned!(body, acc::Set{Symbol})
+    for st in body
+        if st.kind == :assign
+            st.lhs isa Symbol && push!(acc, st.lhs)
+        elseif st.kind == :for
+            push!(acc, st.var)
+            agen_fp_kassigned!(st.body, acc)
+        elseif st.kind == :while
+            agen_fp_kassigned!(st.body, acc)
+        elseif st.kind == :if
+            agen_fp_kassigned!(st.then, acc)
+            agen_fp_kassigned!(st.els, acc)
+        end
+    end
+    return acc
+end
+
+# every write of `A` in `stmts[rng]` as (key, canonical form, unconditional), the canonical form being the bounds of the loops that enclose it and its subscripts with each
+# loop variable renamed by its depth; a write under an `if` or a `while` is not unconditional
+function agen_fp_kwsites!(stmts, rng, A::Symbol, chain::Vector, cond::Bool, out::Vector)
+    for idx in rng
+        st = stmts[idx]
+        if st.kind == :assign
+            if st.lhs isa Expr && st.lhs.head == :ref && st.lhs.args[1] == A
+                ren = Dict{Symbol,Any}(c.var => Symbol("__cv", k) for (k, c) in enumerate(chain))
+                sub(e) = e isa Symbol ? get(ren, e, e) : (e isa Expr ? Expr(e.head, Any[sub(a) for a in e.args]...) : e)
+                form = (Any[(sub(c.lo), sub(c.hi), sub(c.step)) for c in chain], Any[sub(a) for a in st.lhs.args[2:end]])
+                push!(out, (key = agen_site_key(stmts, idx), form = form, cond = cond))
+            end
+        elseif st.kind == :for
+            agen_fp_kwsites!(st.body, eachindex(st.body), A, vcat(chain, [(var = st.var, lo = st.lo, hi = st.hi, step = st.step)]), cond, out)
+        elseif st.kind == :while
+            agen_fp_kwsites!(st.body, eachindex(st.body), A, chain, false, out)
+        elseif st.kind == :if
+            agen_fp_kwsites!(st.then, eachindex(st.then), A, chain, false, out)
+            agen_fp_kwsites!(st.els, eachindex(st.els), A, chain, false, out)
+        end
+    end
+    return out
+end
+
+# the symbols of a canonical form other than the renamed loop variables
+function agen_fp_form_syms(form)
+    acc = Set{Symbol}()
+    agen_fp_collect_form_syms!(form, acc)
+    return filter(x -> !startswith(string(x), "__cv"), acc)
+end
+function agen_fp_collect_form_syms!(e, acc)
+    e isa Symbol && (push!(acc, e); return nothing)
+    e isa Expr && foreach(a -> agen_fp_collect_form_syms!(a, acc), e.head === :call ? e.args[2:end] : e.args)
+    e isa Tuple && foreach(a -> agen_fp_collect_form_syms!(a, acc), e)
+    e isa AbstractVector && foreach(a -> agen_fp_collect_form_syms!(a, acc), e)
+    return nothing
+end
+
+# A solve loop inside a loop runs once per iteration, and the reverse of an instance leaves the array as that instance's loop left it (its own saves are not taken). The
+# next instance's reverse then finds the array rolled back only if, in the same iteration and before the loop, an unconditional write covers every element the loop writes
+# (a loop over the same bounds writing the same subscripts; bounds and subscripts must keep their value over the iteration), and that write has a save pending, so the
+# reverse restores it (agen_fp_converged_later_ok requires it of every write at or after the loop's top-level statement, this one included).
+# A loop that no loop encloses has one instance.
+function agen_fp_converged_rolled_back(c)
+    c.lchain === nothing && return true
+    lsites = agen_fp_kwsites!(c.then, eachindex(c.then), c.array, Any[], true, Any[])
+    isempty(lsites) && return false
+    assigned = agen_fp_kassigned!(c.lchain[1][1], Set{Symbol}())
+    pre = Any[]
+    for (blk, i) in c.lchain
+        append!(pre, agen_fp_kwsites!(blk, 1:i-1, c.array, Any[], true, Any[]))
+    end
+    for l in lsites
+        any(p -> p.cond && p.form == l.form && isempty(intersect(agen_fp_form_syms(p.form), assigned)), pre) || return false
+    end
+    return true
+end
+
+# After the solve loop of `c`, nothing writes the array without a save pending at the write (the reverse of the statements after the loop restores it, so the sweeps find
+# the converged array), and nothing writes it inside a solve loop (the tape of a solve loop keeps the last iteration only). Statements before the top-level statement that holds
+# the loop run before every instance and do not count; every write at or after it does, wherever it stands in an enclosing loop.
+function agen_fp_converged_later_ok(kernel, dets, c, sites)
+    agen_fp_converged_rolled_back(c) || return false
+    out = agen_fp_collect_writes!(kernel.body, c.top:length(kernel.body), c.array, false, dets, Any[])
+    own = Set{Any}(c.keys)
+    for (key, insolve) in out
+        key in own && continue
+        (insolve || get(sites, key, false) !== true) && return false
+    end
+    return true
+end
+
+# The site decisions with the saves of the converged arrays removed: (snap_sites, agen_sites) copies, and `report` gets (array, solve) for each. A candidate whose condition
+# does not hold on the sites that the remat and asnap passes leave is dropped and the rest are tried again.
+function agen_fp_converged_apply(kernel, active_map, dets, snap_sites, agen_sites, ii_plan, report::Vector)
+    cur = agen_fp_converged_cands(kernel, dets, agen_sites)
+    while !isempty(cur)
+        s2 = copy(snap_sites); a2 = copy(agen_sites)
+        for c in cur, k in c.keys
+            s2[k] = false; a2[k] = false
+        end
+        (a3, _) = agen_remat_apply(kernel, agen_tape_map(kernel, active_map, a2), a2)
+        (a3, _) = agen_asnap_apply(kernel, agen_tape_map(kernel, active_map, a3), a3; ii_plan = ii_plan)
+        bad = [j for (j, c) in enumerate(cur) if !agen_fp_converged_later_ok(kernel, dets, c, a3)]
+        if isempty(bad)
+            append!(report, [(array = c.array, solve = c.solve) for c in cur])
+            return (s2, a2)
+        end
+        cur = [c for (j, c) in enumerate(cur) if !(j in bad)]
+    end
+    return (snap_sites, agen_sites)
+end
+
 function stade_adjoint(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
                         dependents::Union{Vector{Symbol},Nothing}=nothing,
-                        keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true)
+                        keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true, checkpoint::Bool=false)
+    if checkpoint
+        ck = agen_ckpt_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, primal_outputs, independents, dependents)
+        ck === nothing || return ck
+    end
+    fp = agen_fp_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, primal_outputs, independents, dependents)
+    fp === nothing || return fp
+    return agen_adjoint_unrolled(expr; independents = independents, dependents = dependents, keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops, primal_outputs = primal_outputs)
+end
+
+# The adjoint that reverses every forward iteration, whatever the loops of the kernel: stade_adjoint without the choice of the fixed-point reverse. A test that compares
+# the generated code with the loop as executed, or that needs the exact dot-product identity with the tangent, asks for this one.
+function agen_adjoint_unrolled(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing,
+                               keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true)
+    return stade_adjoint_(expr, independents, dependents, keep_push_pop, fuse_ii_loops, primal_outputs, false)
+end
+
+# The adjoint as a forward function that records the tape and a backward function that only reads it (agen_split_emit has the contract). Always
+# keep_push_pop = false (the tape is read, never consumed) and never fused (fusion moves adjoint work into the forward sweep). Returns
+# (initstacks, forward, backward, carry_init, carry_f, carry_i, restore, consume); carry_init is `nothing` when no scalar crosses from one half to the other.
+# `restore` lists the primal arrays the backward half rewrites and `consume` the host stacks it pops: a backward sweep that will be repeated needs a fresh copy of each.
+function stade_adjoint_split(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
+                              dependents::Union{Vector{Symbol},Nothing}=nothing)
+    return stade_adjoint_(expr, independents, dependents, false, false, true, true)
+end
+
+# What the fixed-point path is validated on. A function name outside this set has no validated case.
+agen_fp_validated_calls() = Set{Symbol}([:div, :mod, :sin, :cos, :tanh])
+
+# One walk of the then-block of a counted-guard loop: the deepest loop nesting, whether an `if` sits inside, the functions called, and the scalars that hold a
+# reduction (accumulated in a nested loop, or assigned from such a scalar). `red` grows across calls until it stops changing.
+function agen_fp_scan!(e, d::Int, inloop::Bool, red::Set{Symbol}, calls::Set{Symbol}, depth::Ref{Int}, inner_if::Ref{Bool})
+    e isa Expr || return nothing
+    if e.head === :for
+        depth[] = max(depth[], d + 1)
+        agen_fp_scan!(e.args[2], d + 1, true, red, calls, depth, inner_if)
+        return nothing
+    end
+    e.head === :if && (inner_if[] = true)
+    if e.head === :(=) && e.args[1] isa Symbol
+        rsyms = Set{Symbol}(); agen_split_syms!(e.args[2], rsyms)
+        rhs = e.args[2]
+        (inloop && rhs isa Expr && rhs.head === :call && rhs.args[1] === :+ && e.args[1] in rsyms) && push!(red, e.args[1])
+        isempty(intersect(rsyms, red)) || push!(red, e.args[1])
+    end
+    e.head === :call && e.args[1] isa Symbol && !(e.args[1] in (:+, :-, :*, :/, :>, :<, :>=, :<=, :(==), :^, :ref)) && push!(calls, e.args[1])
+    for a in e.args
+        agen_fp_scan!(a, d, inloop, red, calls, depth, inner_if)
+    end
+    return nothing
+end
+
+function agen_fp_divides_by!(e, red::Set{Symbol}, hit::Ref{Bool})
+    e isa Expr || return nothing
+    if e.head === :call && e.args[1] === :/ && length(e.args) == 3
+        s = Set{Symbol}(); agen_split_syms!(e.args[3], s)
+        isempty(intersect(s, red)) || (hit[] = true)
+    end
+    for a in e.args
+        agen_fp_divides_by!(a, red, hit)
+    end
+    return nothing
+end
+
+# The features of the body of one detected loop (`det` from agen_fp_detect).
+function agen_fp_features(det)
+    th = agen_fp_stmts(det.loop.args[2])[1].args[2]
+    red = Set{Symbol}(); calls = Set{Symbol}(); depth = Ref(0); inner_if = Ref(false)
+    for _ in 1:16
+        n0 = length(red)
+        agen_fp_scan!(th, 0, false, red, calls, depth, inner_if)
+        length(red) == n0 && break
+    end
+    hit = Ref(false); agen_fp_divides_by!(th, red, hit)
+    used = Set{Symbol}(); agen_split_syms!(th, used)
+    return (depth = depth[], inner_if = inner_if[], div_by_reduction = hit[], literal_tol = det.tol isa Number, calls = calls, cap_in_body = det.hi isa Symbol && det.hi in used)
+end
+
+# ---- the enclosing nest of a solve loop ----
+# The fixed-point reverse of a solve loop inside other loops runs its sweeps inside the reversed enclosing loops, so the enclosing loops must be ones the GPU stage keeps
+# on the host: a loop that carries a value from one iteration to the next. A loop with independent iterations is offloaded, one thread per index, and a sweep cannot run there.
+
+# the scalar `v` is read in `e` other than as the accumulated operand of `v = v + x` (a commutative accumulation is a reduction, not a carried value)
+function agen_fp_reads_beyond_accum(e, v::Symbol)
+    e isa Symbol && return e === v
+    e isa Expr || return false
+    if e.head === :(=) && e.args[1] === v
+        r = e.args[2]
+        if r isa Expr && r.head === :call && r.args[1] in (:+, :-) && length(r.args) == 3
+            ops = r.args[2:3]
+            k = count(o -> o === v, ops)
+            k == 1 && !any(o -> o !== v && agen_fp_count_sym(o, v) > 0, ops) && return false
+        end
+        return agen_fp_count_sym(r, v) > 0
+    end
+    e.head === :(=) && e.args[1] isa Symbol && return agen_fp_reads_beyond_accum(e.args[2], v)
+    return any(a -> agen_fp_reads_beyond_accum(a, v), e.args)
+end
+
+# the array accesses of a statement: (array, subscripts, is_write, is_accumulation); `A[k] = A[k] + x` is one accumulation
+function agen_fp_accesses!(e, acc::Vector)
+    e isa Expr || return nothing
+    if e.head === :(=) && e.args[1] isa Expr && e.args[1].head === :ref && e.args[1].args[1] isa Symbol
+        lhs = e.args[1]; subs = lhs.args[2:end]; r = e.args[2]
+        accum = r isa Expr && r.head === :call && r.args[1] in (:+, :-) && length(r.args) == 3 &&
+                any(o -> o isa Expr && o.head === :ref && o.args == lhs.args, r.args[2:3]) && agen_fp_count_sym(r, lhs.args[1]) == 1
+        push!(acc, (lhs.args[1], subs, true, accum))
+        foreach(x -> agen_fp_accesses!(x, acc), subs)
+        if accum
+            for o in r.args[2:3]
+                o isa Expr && o.head === :ref && o.args == lhs.args && continue
+                agen_fp_accesses!(o, acc)
+            end
+        else
+            agen_fp_accesses!(r, acc)
+        end
+        return nothing
+    end
+    if e.head === :ref && e.args[1] isa Symbol
+        push!(acc, (e.args[1], e.args[2:end], false, false))
+        foreach(x -> agen_fp_accesses!(x, acc), e.args[2:end])
+        return nothing
+    end
+    foreach(x -> agen_fp_accesses!(x, acc), e.args)
+    return nothing
+end
+
+# Does the counted loop `L` carry a value from one iteration to the next? Only provable evidence counts, so a loop that is not clearly carried is refused:
+# a scalar read before it is assigned and read other than in its own accumulation; an array written (not as an accumulation) at a subscript that leaves out the loop
+# variable (one location for every iteration); an array read and written at subscripts that differ in a dimension that holds the loop variable.
+function agen_fp_carries(L)
+    h = agen_fp_header(L); t = h.var; body = L.args[2]
+    assigned = Set{Symbol}(); agen_fp_assigned_all!(body, assigned)
+    uev = Set{Symbol}(); agen_split_uev!(body, Set{Symbol}(), uev)
+    for v in assigned
+        (v in uev && v !== t && agen_fp_reads_beyond_accum(body, v)) && return true
+    end
+    acc = Any[]; agen_fp_accesses!(body, acc)
+    for (a, subs, wr, accum) in acc
+        wr && !accum && !any(x -> agen_fp_count_sym(x, t) > 0, subs) && return true
+    end
+    for (a, ws, wr, wacc) in acc, (b, rs, rw, racc) in acc
+        (wr && !rw && a === b && length(ws) == length(rs)) || continue
+        any(d -> ws[d] != rs[d] && (agen_fp_count_sym(ws[d], t) > 0 || agen_fp_count_sym(rs[d], t) > 0), eachindex(ws)) && return true
+    end
+    return false
+end
+
+# why the nest around one solve loop does not take the fixed-point reverse: the reasons, empty when it does
+function agen_fp_nest_reasons(det)
+    why = String[]
+    det.inside && push!(why, "the loop is inside another solve loop")
+    det.holds && push!(why, "the loop holds another solve loop")
+    det.cap_elsewhere > 0 && push!(why, "the cap `$(det.hi)` is used outside the headers of solve loops ($(det.cap_elsewhere) times): the one-slot tape replaces every trip count of that cap")
+    fors = Any[e for e in det.enclosing if e.head === :for]
+    counters = Symbol[]
+    for L in fors
+        h = agen_fp_header(L)
+        if h === nothing
+            push!(why, "an enclosing loop is not a plain counted loop")
+            continue
+        end
+        agen_fp_carries(L) || push!(why, "the enclosing loop over `$(h.var)` has independent iterations (the GPU stage offloads such a loop, one thread per index, and a sweep cannot run there)")
+        bsyms = Set{Symbol}(); agen_split_syms!(Expr(:tuple, h.lo, h.hi), bsyms)
+        own = Set{Symbol}(); agen_fp_assigned_all!(L.args[2], own)
+        isempty(intersect(bsyms, own)) || push!(why, "the bound of the enclosing loop over `$(h.var)` is assigned inside it (a ragged trip count has no closed-form tape position)")
+        isempty(intersect(bsyms, Set(counters))) || push!(why, "the bound of the enclosing loop over `$(h.var)` depends on an outer counter (a ragged nest)")
+        for (j, M) in enumerate(fors)
+            M === L && break
+            asg = Set{Symbol}(); agen_fp_assigned_all!(M.args[2], asg)
+            isempty(intersect(bsyms, asg)) || (push!(why, "the bound of the enclosing loop over `$(h.var)` is assigned inside an outer loop (a ragged nest)"); break)
+        end
+        push!(counters, h.var)
+    end
+    capsyms = Symbol[det.hi]; det.tol isa Symbol && push!(capsyms, det.tol)
+    for L in fors, v in capsyms
+        asg = Set{Symbol}(); agen_fp_assigned_all!(L.args[2], asg)
+        v in asg && push!(why, "`$v` is assigned inside an enclosing loop (the sweeps read one value)")
+    end
+    return unique(why)
+end
+
+# Why the fixed-point path does not apply to a detected loop: the reasons, empty when it applies. The path is a whitelist: a loop is accepted only when every
+# feature it shows is one a validated corpus kernel shows (Newton and cosine on a scalar, Jacobi and Gauss-Seidel and tanh sweeps on arrays, a mixed state,
+# a 3-level multigrid). A feature none of them shows is a reason, so a new shape stays on the unrolled adjoint until a corpus kernel validates it.
+function agen_fp_refusal(det)
+    f = agen_fp_features(det)
+    why = String[]
+    f.div_by_reduction && push!(why, "the body divides by a value computed from a reduction (a Krylov or normalised iteration has no validated case)")
+    f.depth > 2 && push!(why, "the body nests loops deeper than 2")
+    f.inner_if && push!(why, "the body holds an if")
+    f.literal_tol && push!(why, "the tolerance is a literal")
+    f.cap_in_body && push!(why, "the body reads the loop's cap `$(det.hi)` (the one-slot tape sizes every stack by the cap, an inner bound that uses it would be sized wrongly)")
+    bad = sort(collect(setdiff(f.calls, agen_fp_validated_calls())))
+    isempty(bad) || push!(why, "the body calls " * join(string.(bad), ", ") * ", which have no validated case")
+    isempty(det.stale) || push!(why, "the state " * join(["`$v`" for v in det.stale], ", ") * " is read, in a statement whose adjoint needs the value, before a solve loop overwrites it (the fixed-point reverse keeps the last iteration's value of the state, not the value the loop found on entry)")
+    append!(why, agen_fp_nest_reasons(det))
+    return why
+end
+
+# The adjoint of a kernel with solve loops (see agen_fp_detect), each loop's reverse done as a fixed-point iteration, at any depth of loop and branch nest. `tape = :one_slot`
+# (the default): the forward loop keeps one slot of tape per instance of a solve loop (one execution of it), the last active iteration's, and the sweeps of an instance
+# repeat the reverse of that iteration until the state adjoint, in squared norm, is below `tol` times its first value (`tol` is the loop's own), at most as many sweeps
+# as the loop has iterations. An instance that stopped on its cap raises (there is no fixed point). `tape = :full` keeps the cap-sized tape and the unrolled reverse for
+# a cut-off loop; it handles one top-level loop only (the reference the one-slot text is tested against).
+# keep_push_pop = false, no fusion. Returns (initstacks, adjoint, primal_pruned, loop, loops, converged), `converged` listing the (array, solve) whose in-loop saves are not taken (agen_fp_converged_apply); the last stack is `fp_info`, five Float64:
+# [1] iterations that ran in all instances, [2] most sweeps in one instance, [3] worst final over first squared norm, [4] instances that stopped on their cap,
+# [5] status: 0 ok, 1 the sweeps of an instance did not settle, 2 an instance stopped on its cap (:full: [1] last active iteration, [4] 0 or 1, [5] 1 or 0).
+function agen_adjoint_fixedpoint(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
+                                   dependents::Union{Vector{Symbol},Nothing}=nothing, tape::Symbol=:one_slot)
+    kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
+    found = agen_fp_detect(expr, kernel.sig.kinds; kernel = kernel)
+    isempty(found) && error("agen_adjoint_fixedpoint: `$(kernel.sig.name)` has $(length(found)) counted-guard loops (`for k = 1:n` holding one `if residual > tol`), it needs at least one")
+    converged = Any[]
+    r = tape === :one_slot ? stade_adjoint_(expr, independents, dependents, false, false, true, false, found, converged) :
+                             stade_adjoint_(expr, independents, dependents, false, false, true, false)
+    if tape === :one_slot
+        w = agen_fp_rewrite_one_slot(r.adjoint, r.initstacks, found)
+    else
+        (length(found) == 1 && isempty(found[1].enclosing)) || error("agen_adjoint_fixedpoint: tape = :full handles one top-level counted-guard loop only")
+        w = agen_fp_rewrite(r.adjoint, r.initstacks, found[1])
+    end
+    return (initstacks = w.initstacks, adjoint = w.adjoint, primal_pruned = r.primal_pruned, loop = found[1], loops = found, converged = converged)
+end
+
+# The HVP with the fixed-point reverse: the same loops, site decisions, one-slot tape and sweeps as agen_adjoint_fixedpoint, on the code of stade_hvp_. The sweeps
+# repeat the doubled reverse of the last active iteration until the state adjoint and its tangent settle.
+function agen_hvp_fixedpoint(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing)
+    kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
+    found = agen_fp_detect(expr, kernel.sig.kinds; kernel = kernel)
+    isempty(found) && error("agen_hvp_fixedpoint: `$(kernel.sig.name)` has no counted-guard loop (`for k = 1:n` holding one `if residual > tol`), it needs at least one")
+    converged = Any[]
+    r = stade_hvp_(expr, independents, dependents, false, false, found, converged)
+    w = agen_fp_rewrite_one_slot(r.hvp, r.initstacks, found; hvp = true)
+    return (initstacks = w.initstacks, hvp = w.adjoint, loop = found[1], loops = found, converged = converged)
+end
+
+# The host-side verdict on the `fp_info` of one run of a agen_adjoint_fixedpoint adjoint: an error when the forward loop stopped on its cap (status 2, the
+# state is not at a fixed point) or the sweeps did (status 1, the reverse of the iteration does not contract). Returns the sweeps run.
+function agen_adjoint_fixedpoint_check(info::AbstractVector)
+    length(info) == 5 || error("agen_adjoint_fixedpoint_check: fp_info has $(length(info)) entries, expected 5")
+    (info[4] == 0 && info[5] != 2) || error("agen_adjoint_fixedpoint_check: the forward loop stopped on its cap in $(Int(info[4])) instance(s), the state is not at a fixed point and the fixed-point adjoint does not apply")
+    info[5] == 0 || error("agen_adjoint_fixedpoint_check: $(Int(info[2])) reverse sweeps did not settle the state adjoint (its squared norm is still $(info[3]) of the first sweep's), the iteration does not contract")
+    return Int(info[2])
+end
+
+function stade_adjoint_(expr::Expr, independents, dependents, keep_push_pop::Bool, fuse_ii_loops::Bool, primal_outputs::Bool, split::Bool, fp_dets = nothing, fp_report = nothing)
     kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
     kernel = norm_insert_dead_entry_resets(kernel)   # see norm_dead_entry_vars
     active_map = act_analyze(kernel)
-    snap_sites, agen_sites = stade_site_level_tbr_check(kernel)
+    ii_plan = fuse_ii_loops ? stade_ii_plan_check(kernel) : nothing
+    # the plan is classified from the conservative sites; the emitted sites then keep a condition read only inside a loop the plan recomputes
+    snap_sites, agen_sites = stade_site_level_tbr_check(kernel; ii_plan = ii_plan)
+    # the fixed-point reverse (agen_adjoint_fixedpoint) reads the arrays of a solve loop as the loop left them where that is sound: their saves inside the loop are not taken
+    fp_dets === nothing || ((snap_sites, agen_sites) = agen_fp_converged_apply(kernel, active_map, fp_dets, snap_sites, agen_sites, ii_plan, fp_report))
     snapshot_plan = snap_plan(kernel, active_map; site_needed = snap_sites)
     keep_push_pop || agen_refuse_itbr_sized(snapshot_plan)
     lin_plan = lin_build(kernel, active_map)
-    ii_plan = fuse_ii_loops ? stade_ii_plan_check(kernel) : nothing
-    (agen_sites, remat) = keep_push_pop ? (agen_sites, nothing) : agen_remat_apply(kernel, active_map, agen_sites)
-    (agen_sites, asnap) = keep_push_pop ? (agen_sites, nothing) : agen_asnap_apply(kernel, active_map, agen_sites; ii_plan = ii_plan)
+    (agen_sites, remat) = keep_push_pop ? (agen_sites, nothing) : agen_remat_apply(kernel, agen_tape_map(kernel, active_map, agen_sites), agen_sites)
+    (agen_sites, asnap) = keep_push_pop ? (agen_sites, nothing) : agen_asnap_apply(kernel, agen_tape_map(kernel, active_map, agen_sites), agen_sites; ii_plan = ii_plan)
     asnap === nothing || (snapshot_plan = vcat(snapshot_plan, agen_asnap_sites(asnap)))
-    return agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop = keep_push_pop, push_pop = agen_sites, ii_plan = ii_plan, remat = remat, primal_outputs = primal_outputs)
+    return agen_emit(kernel, lin_plan, snapshot_plan; keep_push_pop = keep_push_pop, push_pop = agen_sites, ii_plan = ii_plan, remat = remat, primal_outputs = primal_outputs, split = split)
 end
 
 function stade_hvp(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
                     dependents::Union{Vector{Symbol},Nothing}=nothing,
-                    keep_push_pop::Bool=true, fuse_ii_loops::Bool=false)
+                    keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, checkpoint::Bool=false)
+    if checkpoint
+        ck = agen_ckpt_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, true, independents, dependents; hvp = true)
+        if ck !== nothing
+            return (initstacks = ck.initstacks, hvp = ck.adjoint, regions = ck.regions, sets = ck.sets, primal = ck.primal)
+        end
+    end
+    fp = agen_fp_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, true, independents, dependents; hvp = true)
+    fp === nothing || return fp
+    return agen_hvp_unrolled(expr; independents = independents, dependents = dependents, keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+end
+
+# The HVP that differentiates every forward iteration, whatever the loops of the kernel: stade_hvp without the choice of the fixed-point reverse.
+function agen_hvp_unrolled(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing,
+                           keep_push_pop::Bool=true, fuse_ii_loops::Bool=false)
+    return stade_hvp_(expr, independents, dependents, keep_push_pop, fuse_ii_loops)
+end
+
+function stade_hvp_(expr::Expr, independents, dependents, keep_push_pop::Bool, fuse_ii_loops::Bool, fp_dets = nothing, fp_report = nothing)
     kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
     kernel = norm_insert_dead_entry_resets(kernel)   # see norm_dead_entry_vars
     active_map = act_analyze(kernel)
-    snap_sites, agen_sites = stade_site_level_tbr_check(kernel)
+    ii_plan = fuse_ii_loops ? stade_ii_plan_check(kernel) : nothing
+    snap_sites, agen_sites = stade_site_level_tbr_check(kernel; ii_plan = ii_plan)
+    # same site decision as stade_adjoint_: the sweeps read the arrays of a solve loop as the loop left them where that is sound
+    fp_dets === nothing || ((snap_sites, agen_sites) = agen_fp_converged_apply(kernel, active_map, fp_dets, snap_sites, agen_sites, ii_plan, fp_report))
     snapshot_plan = snap_plan(kernel, active_map; site_needed = snap_sites)
     if !keep_push_pop
         # the refusals stade_adjoint reaches inside agen_emit, made here before the layout pass can fail on a stack with no size
@@ -18022,9 +20267,8 @@ function stade_hvp(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothi
         agen_refuse_itbr_sized(snapshot_plan)
     end
     lin_plan = lin_build(kernel, active_map)
-    ii_plan = fuse_ii_loops ? stade_ii_plan_check(kernel) : nothing
-    (agen_sites, remat) = keep_push_pop ? (agen_sites, nothing) : agen_remat_apply(kernel, active_map, agen_sites)
-    (agen_sites, asnap) = keep_push_pop ? (agen_sites, nothing) : agen_asnap_apply(kernel, active_map, agen_sites; ii_plan = ii_plan)
+    (agen_sites, remat) = keep_push_pop ? (agen_sites, nothing) : agen_remat_apply(kernel, agen_tape_map(kernel, active_map, agen_sites), agen_sites)
+    (agen_sites, asnap) = keep_push_pop ? (agen_sites, nothing) : agen_asnap_apply(kernel, agen_tape_map(kernel, active_map, agen_sites), agen_sites; ii_plan = ii_plan)
     asnap === nothing || (snapshot_plan = vcat(snapshot_plan, agen_asnap_sites(asnap)))
     layout = nothing
     value_needed = exempt = stacks = nothing
@@ -18034,10 +20278,10 @@ function stade_hvp(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothi
         reassigned = agen_collect_reassigned_all(kernel.body)
         exempt = agen_exempt_vars(kernel, value_needed)
         stacks = agen_stack_map(snapshot_plan)
-        layout = agen_layout(kernel, kernel.sig.kinds, active_map, value_needed, reassigned, exempt, stacks; push_pop = agen_sites)
+        layout = agen_layout(kernel, kernel.sig.kinds, agen_tape_map(kernel, active_map, agen_sites), value_needed, reassigned, exempt, stacks; push_pop = agen_sites)
     end
     (initstacks_expr, table_names, tot_names, val_names) = agen_init_emit(kernel, snapshot_plan; keep_push_pop = keep_push_pop, layout = layout,
-                                      active_map = active_map, value_needed = value_needed, exempt = exempt, stacks = stacks, push_pop = agen_sites)
+                                      active_map = agen_tape_map(kernel, active_map, agen_sites), value_needed = value_needed, exempt = exempt, stacks = stacks, push_pop = agen_sites)
     tier_b_extra_args = vcat(table_names, tot_names, val_names)
     hvp_expr = hvp_emit(kernel, active_map, lin_plan, snapshot_plan; keep_push_pop = keep_push_pop, layout = layout, push_pop = agen_sites,
                          tier_b_extra_args = tier_b_extra_args, ii_plan = ii_plan, remat = remat)
@@ -18046,7 +20290,7 @@ function stade_hvp(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothi
 # adjoint and hvp calls needs hvp_expr's signature to match. hvp_expr's fwd/bwd reuse the same agen_forward_body/agen_backward_body calls as
 # the adjoint path, landing on the same unused set. is_hvp=true additionally drops each dropped stack's orphaned `<stack>_d` shadow alloc.
     (hvp_expr, initstacks_expr) = agen_finalize_stacks(hvp_expr, initstacks_expr, snapshot_plan, ii_plan; is_hvp = true,
-                                                         force = !keep_push_pop && (any(s -> agen_asnap_site_array(s, kernel.sig.kinds) !== nothing, snapshot_plan) || !isempty(agen_remat_cross_vars(remat))))
+                                                         force = !keep_push_pop)
     return (hvp = hvp_expr, initstacks = initstacks_expr)
 end
 
@@ -18064,21 +20308,747 @@ function stade_tangent_file(in_path::String, out_path::String; keep_push_pop::Bo
     return out_path
 end
 
-function stade_adjoint_file(in_path::String, out_path::String; keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true)
+# With `keep_push_pop = false` a kernel whose ragged loop nest sits inside another ragged loop keeps `push!`/`pop!` calls in the generated
+# function (the tainted stacks of agen_layout_walk!). They run on the host, so a GPU adjoint pays one copy per element. Returns a one-line
+# note for the caller, or `nothing` when the function has none. Reads the generated function, so it cannot disagree with it.
+function agen_host_stack_note(kernel, generated_fn)
+    npush = Ref(0); npop = Ref(0)
+    function walk(x)
+        x isa Expr || return
+        if x.head === :call && !isempty(x.args)
+            x.args[1] === :push! && (npush[] += 1)
+            x.args[1] === :pop! && (npop[] += 1)
+        end
+        foreach(walk, x.args)
+    end
+    walk(generated_fn)
+    npush[] + npop[] == 0 && return nothing
+    off = agen_tier_b_offender(kernel)
+    why = off === nothing ? "a loop bound that changes inside a loop" : "the loop bound `$(off)`, assigned inside a loop that is nested in another loop with changing bounds"
+    return "keep_push_pop = false: `$(kernel.sig.name)` still has $(npush[]) push! and $(npop[]) pop! calls on the host ($(why)). On a GPU each stored value then goes through the host. " *
+           "If the bound keeps its value from one pass to the next, assigning it once before the loops removes them; otherwise writing those loops with a constant bound and an `if X <= bound` mask does (README)."
+end
+
+# The adjoint of `expr` with the fixed-point reverse of its counted-guard loop (agen_adjoint_fixedpoint), or `nothing` with one @info line that gives the reason.
+# It applies only to a kernel with exactly one such loop, keep_push_pop = false, no fusion, primal_outputs = true and a loop the agen_fp_refusal rule accepts.
+# A deliberate refusal of the generator (a loop that accumulates and consumes no state adjoint) is the same: any other error is raised.
+function agen_fp_adjoint_or_nothing(expr::Expr, keep_push_pop::Bool, fuse_ii_loops::Bool, primal_outputs::Bool,
+                                    independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing; hvp::Bool = false)
+    who = hvp ? "stade_hvp" : "stade_adjoint"
+    kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
+    found = agen_fp_detect(expr, kernel.sig.kinds; kernel = kernel)
+    isempty(found) && return nothing
+    why = nothing
+    if keep_push_pop
+        why = "keep_push_pop = true (the fixed-point reverse needs keep_push_pop = false)"
+    elseif fuse_ii_loops
+        why = "fuse_ii_loops = true (the fixed-point reverse needs no fusion)"
+    elseif !primal_outputs
+        why = "primal_outputs = false"
+    else
+        r = unique(vcat([agen_fp_refusal(d) for d in found]...))
+        isempty(r) || (why = join(r, "; "))
+    end
+    if why !== nothing
+        @info "$who: `$(kernel.sig.name)` has a counted-guard loop and keeps its unrolled reverse: $why"
+        return nothing
+    end
+    try
+        fp = hvp ? agen_hvp_fixedpoint(expr; independents = independents, dependents = dependents) : agen_adjoint_fixedpoint(expr; independents = independents, dependents = dependents)
+        @info "$who: `$(kernel.sig.name)` has a counted-guard loop and takes the fixed-point reverse: a loop that converged leaves its arrays at the converged field, a loop that stopped on its cap runs the unrolled reverse"
+        return fp
+    catch e
+        (e isa ErrorException && startswith(e.msg, "agen_adjoint_fixedpoint:")) || rethrow()
+        @info "$who: `$(kernel.sig.name)` has a counted-guard loop and keeps its unrolled reverse: $(e.msg)"
+        return nothing
+    end
+end
+
+# ==== agen_ckpt_*: checkpointed regions ====
+# A region is a sequential loop at the top level of the kernel that holds tape. The forward pass stores the state only at the start of each segment of `ck` steps. The
+# reverse pass restores one checkpoint, runs the segment again with its tape and reverses it, so the tape holds `ck` steps and not all of them. The kernel is
+# strip-mined (`for s = 1:nseg; for tl = 1:ck; t = ...; if t <= hi; body`), the ordinary adjoint of that kernel is generated, and its text is rewritten: the tape
+# leaves the forward loop, the segment index leaves the tape positions and the stack sizes (as the solve counter does in agen_fp_slot).
+
+agen_ckpt_stack_name(a) = a isa Symbol && (endswith(string(a), "_stack") || endswith(string(a), "_stack_d"))
+
+# a statement the generator wrote for the tape: a store into a stack or the index it uses (the shared `__icse_` temporaries stay: the primal may read them)
+agen_ckpt_is_tape_stmt(s) = s isa Expr && s.head === :(=) &&
+    ((s.args[1] isa Symbol && (startswith(string(s.args[1]), "__idx_") || startswith(string(s.args[1]), "__sbase_"))) ||
+     (s.args[1] isa Expr && s.args[1].head === :ref && agen_ckpt_stack_name(s.args[1].args[1])))
+
+# the arrays and scalars written below `x`, and the loop variables (not state)
+function agen_ckpt_written!(x, arrs::Set{Symbol}, scal::Set{Symbol}, lvars::Set{Symbol})
+    x isa Expr || return nothing
+    if x.head === :(=) || x.head in (:+=, :-=, :*=, :/=)
+        lhs = x.args[1]
+        lhs isa Symbol && push!(scal, lhs)
+        lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol && push!(arrs, lhs.args[1])
+        lhs isa Expr && lhs.head === :tuple && foreach(v -> v isa Symbol && push!(scal, v), lhs.args)
+    elseif x.head === :for && x.args[1] isa Expr && x.args[1].args[1] isa Symbol
+        push!(lvars, x.args[1].args[1])
+    end
+    foreach(a -> agen_ckpt_written!(a, arrs, scal, lvars), x.args)
+    return nothing
+end
+
+# `lo:hi` of a loop statement written with a two-part range and no step, else nothing
+function agen_ckpt_range(st)
+    h = agen_fp_header(st)
+    (h !== nothing && h.step === 1) || return nothing
+    rng = st.args[1].args[2]
+    length(rng.args) == 3 || return nothing
+    return h
+end
+
+# Does the loop carry state from one iteration to the next? A scalar that is read before it is assigned, or an array written at a subscript that is not the same for every access
+# and does not hold the loop variable, is carried. Stricter than agen_fp_carries, which takes an accumulation `v[i] = v[i] + ..` for commutative even when the body reads `v` elsewhere.
+function agen_ckpt_carries(L)
+    h = agen_fp_header(L); t = h.var; body = L.args[2]
+    arrs = Set{Symbol}(); scal = Set{Symbol}(); lvars = Set{Symbol}()
+    agen_ckpt_written!(body, arrs, scal, lvars)
+    uev = Set{Symbol}(); agen_split_uev!(body, Set{Symbol}(), uev)
+    any(v -> v in uev && v !== t && !(v in lvars), scal) && return true
+    acc = Any[]; agen_fp_accesses!(body, acc)
+    for a in arrs
+        subs = [x[2] for x in acc if x[1] === a]
+        isempty(subs) && continue
+        all(sb -> sb == subs[1], subs) || return true
+        any(x -> agen_fp_count_sym(x, t) > 0, subs[1]) || return true
+    end
+    return false
+end
+
+# The top-level loops of the kernel that can be regions (tests 1, 3 and 4 of the plan), and one reason for each loop that cannot: (candidates, reasons).
+# A candidate is (index in the statement list, var, lo, hi). Test 2 (the loop holds tape) is made on the generated adjoint.
+function agen_ckpt_candidates(expr::Expr, kernel; min_trip::Int = 8)
+    stmts = agen_fp_stmts(expr.args[2])
+    kinds = kernel.sig.kinds
+    solves = agen_fp_detect(expr, kinds; kernel = kernel)
+    cands = NamedTuple[]; reasons = String[]
+    for (j, st) in enumerate(stmts)
+        (st isa Expr && st.head === :for) || continue
+        if any(d -> d.loop === st, solves)
+            push!(reasons, "the loop at statement $j is a solve loop (the fixed-point reverse handles it)")
+            continue
+        end
+        h = agen_ckpt_range(st)
+        if h === nothing
+            push!(reasons, "the loop at statement $j is not `for v = lo:hi`")
+            continue
+        end
+        arrs = Set{Symbol}(); scal = Set{Symbol}(); lvars = Set{Symbol}()
+        agen_ckpt_written!(st.args[2], arrs, scal, lvars)
+        bound = Set{Symbol}(); agen_split_syms!(h.lo, bound); agen_split_syms!(h.hi, bound)
+        why = nothing
+        if !isempty(intersect(bound, union(arrs, scal, lvars))) || h.var in bound
+            why = "its bounds change inside the loop"
+        elseif !agen_ckpt_carries(st)
+            why = "its iterations are independent (nothing is carried from one step to the next)"
+        elseif h.lo isa Integer && h.hi isa Integer && h.hi - h.lo + 1 <= min_trip
+            why = "its literal trip count is $(h.hi - h.lo + 1), at most $min_trip (no segment length saves memory)"
+        elseif h.var in union(arrs, scal) || any(v -> v in (:ck,), union(arrs, scal, lvars))
+            why = "it assigns its own counter or the name `ck`"
+        end
+        why === nothing ? push!(cands, (index = j, var = h.var, lo = h.lo, hi = h.hi)) : push!(reasons, "the loop over `$(h.var)` is not a region: $why")
+    end
+    return (cands, reasons)
+end
+
+# ---- cover analysis: the arrays of a region whose value on entry to a step no read of the step sees ----
+# A linear form is a Dict{Any,Int} (a symbol or `nothing` for the constant to its coefficient), with zero coefficients removed.
+function agen_ckpt_lin_add(a::Dict{Any,Int}, b::Dict{Any,Int}, sgn::Int)
+    out = copy(a)
+    for (k, v) in b
+        out[k] = get(out, k, 0) + sgn * v
+    end
+    for k in collect(keys(out)); out[k] == 0 && delete!(out, k); end
+    return out
+end
+
+# the integer expression `e` as a linear form, or nothing; `div`, `mod`, a product of two symbols and a float are not linear
+function agen_ckpt_lin(e)
+    e isa Integer && return e == 0 ? Dict{Any,Int}() : Dict{Any,Int}(nothing => Int(e))
+    e isa Symbol && return Dict{Any,Int}(e => 1)
+    (e isa Expr && e.head === :call && e.args[1] isa Symbol) || return nothing
+    f = e.args[1]; n = length(e.args)
+    if f === :+ && n >= 3
+        acc = Dict{Any,Int}()
+        for x in e.args[2:end]
+            l = agen_ckpt_lin(x); l === nothing && return nothing
+            acc = agen_ckpt_lin_add(acc, l, 1)
+        end
+        return acc
+    elseif f === :- && n == 3
+        a = agen_ckpt_lin(e.args[2]); b = agen_ckpt_lin(e.args[3])
+        (a === nothing || b === nothing) && return nothing
+        return agen_ckpt_lin_add(a, b, -1)
+    elseif f === :- && n == 2
+        a = agen_ckpt_lin(e.args[2]); a === nothing && return nothing
+        return agen_ckpt_lin_add(Dict{Any,Int}(), a, -1)
+    elseif f === :* && n == 3
+        for (c, x) in ((e.args[2], e.args[3]), (e.args[3], e.args[2]))
+            if c isa Integer
+                l = agen_ckpt_lin(x); l === nothing && return nothing
+                return agen_ckpt_lin_add(Dict{Any,Int}(), l, Int(c))
+            end
+        end
+    end
+    return nothing
+end
+
+# the form of a subscript or bound: a symbol that the body assigns is no invariant, unless it is the variable of an enclosing loop of the analysis
+function agen_ckpt_lin_ok(e, ranges::Vector, bad::Set{Symbol})
+    l = agen_ckpt_lin(e); l === nothing && return nothing
+    for k in keys(l)
+        k === nothing && continue
+        (k in bad && !any(r -> r.var === k, ranges)) && return nothing
+    end
+    return l
+end
+
+# is a <= b for every value of the loop variables in `ranges` (innermost last)? A variable is replaced by the bound that makes b - a smallest.
+function agen_ckpt_le(a::Dict{Any,Int}, b::Dict{Any,Int}, ranges::Vector)
+    d = agen_ckpt_lin_add(b, a, -1)
+    for r in Iterators.reverse(ranges)
+        c = get(d, r.var, 0)
+        c == 0 && continue
+        bound = c > 0 ? r.lo : r.hi
+        bound === nothing && return false
+        delete!(d, r.var)
+        d = agen_ckpt_lin_add(d, bound, c)
+    end
+    return all(kv -> kv[1] === nothing && kv[2] >= 0, d)
+end
+
+agen_ckpt_lin_eq(a::Dict{Any,Int}, b::Dict{Any,Int}) = isempty(agen_ckpt_lin_add(a, b, -1))
+
+# a covered interval, and the cover of an array as a list of them; adjacent intervals are merged (the union of [a,b] and [b+1,c] holds [a,c], empty ones included)
+function agen_ckpt_cov_add!(pieces::Vector{Any}, lo::Dict{Any,Int}, hi::Dict{Any,Int})
+    push!(pieces, (lo = lo, hi = hi))
+    one = Dict{Any,Int}(nothing => 1)
+    changed = true
+    while changed && length(pieces) < 24
+        changed = false
+        for p in copy(pieces), q in copy(pieces)
+            agen_ckpt_lin_eq(q.lo, agen_ckpt_lin_add(p.hi, one, 1)) || continue
+            any(x -> agen_ckpt_lin_eq(x.lo, p.lo) && agen_ckpt_lin_eq(x.hi, q.hi), pieces) && continue
+            push!(pieces, (lo = p.lo, hi = q.hi)); changed = true
+        end
+    end
+    return nothing
+end
+
+# every indexed read of the expression: (array, subscripts)
+function agen_ckpt_reads!(x, out::Vector{Any})
+    x isa Expr || return nothing
+    if x.head === :ref && x.args[1] isa Symbol
+        push!(out, (x.args[1], x.args[2:end]))
+    end
+    foreach(a -> agen_ckpt_reads!(a, out), x.args)
+    return nothing
+end
+
+# the piece list of a loop's body that its iterations as a whole cover: a write at a point that holds the loop variable covers the range of the variable, one without it covers
+# the same point if the loop runs at least once
+function agen_ckpt_cov_expand(piece, v::Symbol, lo, hi, ranges::Vector)
+    (lo === nothing || hi === nothing) && return nothing
+    cl = get(piece.lo, v, 0); ch = get(piece.hi, v, 0)
+    runs = agen_ckpt_le(lo, hi, ranges)
+    if cl == 0 && ch == 0
+        return runs ? piece : nothing
+    end
+    cl == 1 && ch == 1 || return nothing
+    width = agen_ckpt_lin_add(piece.hi, piece.lo, -1)
+    haskey(width, v) && return nothing
+    (all(kv -> kv[1] === nothing, width) && get(width, nothing, 0) >= 0) || return nothing
+    (get(width, nothing, 0) == 0 || runs) || return nothing
+    sub(f, x) = (g = copy(f); delete!(g, v); agen_ckpt_lin_add(g, x, 1))
+    return (lo = sub(piece.lo, lo), hi = sub(piece.hi, hi))
+end
+
+# Walks the statements in order with the cover of each array so far; every read that the cover does not hold puts its array in `exposed`. A write under an `if` or a loop that
+# may not run covers only what follows it inside that construct. A subscript the analysis cannot read, or an array with another count of subscripts than one, is exposed.
+function agen_ckpt_exposed!(stmts, cov::Dict{Symbol,Vector{Any}}, ranges::Vector, bad::Set{Symbol}, exposed::Set{Symbol})
+    covered(a, subs) = begin
+        length(subs) == 1 || return false
+        e = agen_ckpt_lin_ok(subs[1], ranges, bad); e === nothing && return false
+        any(p -> agen_ckpt_le(p.lo, e, ranges) && agen_ckpt_le(e, p.hi, ranges), get(cov, a, Any[]))
+    end
+    check(x) = begin
+        rd = Any[]; agen_ckpt_reads!(x, rd)
+        for (a, subs) in rd; covered(a, subs) || push!(exposed, a); end
+    end
+    for st in stmts
+        if st isa Expr && st.head === :(=) && st.args[1] isa Union{Symbol,Expr}
+            lhs = st.args[1]; check(st.args[2])
+            if lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol
+                foreach(check, lhs.args[2:end])
+                if length(lhs.args) == 2
+                    e = agen_ckpt_lin_ok(lhs.args[2], ranges, bad)
+                    e === nothing || agen_ckpt_cov_add!(get!(cov, lhs.args[1], Any[]), e, e)
+                end
+            end
+        elseif st isa Expr && st.head === :for
+            h = agen_fp_header(st)
+            check(st.args[1].args[2])
+            v = h === nothing ? nothing : h.var
+            lo = h !== nothing && h.step === 1 ? agen_ckpt_lin_ok(h.lo, ranges, bad) : nothing
+            hi = h !== nothing && h.step === 1 ? agen_ckpt_lin_ok(h.hi, ranges, bad) : nothing
+            inner = Dict{Symbol,Vector{Any}}(k => copy(x) for (k, x) in cov)
+            before = Dict{Symbol,Int}(k => length(x) for (k, x) in cov)
+            vv = v === nothing ? Symbol("__ck_unknown") : v
+            agen_ckpt_exposed!(agen_fp_stmts(st.args[2]), inner, vcat(ranges, Any[(var = vv, lo = lo, hi = hi)]), bad, exposed)
+            for (a, ps) in inner, p in ps[get(before, a, 0) + 1:end]
+                q = agen_ckpt_cov_expand(p, vv, lo, hi, ranges)
+                q === nothing || agen_ckpt_cov_add!(get!(cov, a, Any[]), q.lo, q.hi)
+            end
+        elseif st isa Expr && st.head in (:if, :elseif)
+            check(st.args[1])
+            for arm in st.args[2:end]
+                body = arm isa Expr && arm.head === :elseif ? Any[arm] : agen_fp_stmts(arm)
+                agen_ckpt_exposed!(body, Dict{Symbol,Vector{Any}}(k => copy(x) for (k, x) in cov), ranges, bad, exposed)
+            end
+        else
+            check(st)
+        end
+    end
+    return exposed
+end
+
+# The state a region must save: every array and every float scalar the body writes, and the integer scalars that hold a value on entry. A float scalar that the body assigns
+# before it reads still carries a value from one step to the next for the tape, which pushes the old value of every scalar before it is overwritten. Larger than needed and safe.
+function agen_ckpt_set(expr::Expr, kernel, c)
+    stmts = agen_fp_stmts(expr.args[2]); st = stmts[c.index]
+    kinds = kernel.sig.kinds
+    arrs = Set{Symbol}(); scal = Set{Symbol}(); lvars = Set{Symbol}()
+    agen_ckpt_written!(st.args[2], arrs, scal, lvars)
+    A = sort(Symbol[a for a in arrs if get(kinds, a, :none) in (:array_float, :array_int)]; by = string)
+    # an integer scalar that the body assigns before it reads has no value on entry, and the adjoint does not declare it before the loop
+    uev = Set{Symbol}(); agen_split_uev!(st.args[2], Set{Symbol}(), uev)
+    before = Set{Symbol}(a for a in kernel.sig.args)
+    for p in stmts[1:c.index - 1]
+        p isa Expr && p.head === :(=) && p.args[1] isa Symbol && push!(before, p.args[1])
+    end
+    S = sort(Symbol[v for v in scal if !(v in lvars) && v !== c.var && (get(kinds, v, :none) === :scalar_float || (get(kinds, v, :none) === :scalar_int && (v in before || v in uev)))]; by = string)
+    # the inputs the region only reads and a later statement writes: the segment is run again after that statement, so they are saved at the start of the region
+    arrs2 = Set{Symbol}(); scal2 = Set{Symbol}(); lvars2 = Set{Symbol}()
+    foreach(x -> agen_ckpt_written!(x, arrs2, scal2, lvars2), stmts[c.index + 1:end])
+    used = Set{Symbol}(); agen_split_syms!(st.args[2], used)
+    IA = sort(Symbol[a for a in arrs2 if a in used && !(a in arrs) && get(kinds, a, :none) in (:array_float, :array_int)]; by = string)
+    IS = sort(Symbol[v for v in scal2 if v in used && !(v in scal) && !(v in lvars) && !(v in lvars2) && v !== c.var && get(kinds, v, :none) in (:scalar_float, :scalar_int)]; by = string)
+    # an array that every step covers with its own writes before any read keeps no value from one step to the next: its entry value to a segment is not saved
+    exposed = agen_ckpt_exposed!(agen_fp_stmts(st.args[2]), Dict{Symbol,Vector{Any}}(), Any[], union(scal, lvars), Set{Symbol}())
+    scratch = Symbol[a for a in A if !(a in exposed)]
+    return (arrays = A, scalars = S, in_arrays = IA, in_scalars = IS, scratch = scratch)
+end
+
+# the kernel with the region loops strip-mined; `ck` is its last argument. Returns (expr, regions) with each region's fresh names.
+function agen_ckpt_strip_mine(expr::Expr, cands::Vector)
+    stmts = agen_fp_stmts(expr.args[2])
+    regions = NamedTuple[]
+    out = Any[]
+    for (j, st) in enumerate(stmts)
+        k = findfirst(c -> c.index == j, cands)
+        if k === nothing
+            push!(out, st); continue
+        end
+        c = cands[k]
+        s = Symbol("__ck_s", k); tl = Symbol("__ck_tl", k); nseg = Symbol("__ck_nseg", k)
+        lo = c.lo; hi = c.hi
+        span = lo isa Integer ? (hi isa Integer ? hi - lo + 1 : :($hi - $(lo - 1))) : :($hi - $lo + 1)
+        nsegdef = :($nseg = div($span + ck - 1, ck))
+        off = lo === 1 ? :(($s - 1) * ck + $tl) : :(($s - 1) * ck + $tl + ($lo - 1))
+        guard = Expr(:if, :($(c.var) <= $hi), Expr(:block, agen_fp_stmts(st.args[2])...))
+        inner = Expr(:for, :($tl = 1:ck), Expr(:block, :($(c.var) = $off), guard))
+        push!(out, nsegdef)
+        push!(out, Expr(:for, :($s = 1:$nseg), Expr(:block, inner)))
+        push!(regions, merge(c, (s = s, tl = tl, nseg = nseg, number = k)))
+    end
+    sig = expr.args[1]
+    (sig isa Expr && sig.head === :call) || error("agen_ckpt: the kernel signature is not a plain call")
+    any(a -> a === :ck || (a isa Expr && a.head === :(::) && a.args[1] === :ck), sig.args) && error("agen_ckpt: the kernel already has an argument named `ck`")
+    agen_fp_uses(expr.args[2], :ck) && error("agen_ckpt: the kernel uses the name `ck`")
+    newsig = Expr(:call, sig.args..., :ck)
+    return (Expr(expr.head, newsig, Expr(:block, out...)), regions)
+end
+
+# `e` without the statements the generator wrote for the tape; a loop or branch left empty goes too
+function agen_ckpt_strip(stmts::Vector)
+    out = Any[]
+    for st in stmts
+        agen_ckpt_is_tape_stmt(st) && continue
+        if st isa Expr && st.head === :for
+            body = agen_ckpt_strip(agen_fp_stmts(st.args[2]))
+            isempty(body) || push!(out, Expr(:for, st.args[1], Expr(:block, body...)))
+        elseif st isa Expr && (st.head === :if || st.head === :elseif)
+            th = agen_ckpt_strip(agen_fp_stmts(st.args[2]))
+            el = length(st.args) >= 3 ? agen_ckpt_strip(agen_fp_stmts(st.args[3])) : Any[]
+            if isempty(th) && isempty(el)
+                continue
+            end
+            push!(out, isempty(el) ? Expr(st.head, st.args[1], Expr(:block, th...)) : Expr(st.head, st.args[1], Expr(:block, th...), Expr(:block, el...)))
+        else
+            push!(out, st)
+        end
+    end
+    return out
+end
+
+# every tape index of `e` with the segment counter and the segment count taken out: one segment's worth of positions
+# the integer temporaries that the CSE pass of an HVP makes (`__ihcse_`), in the same table as the `__icse_` ones: a tape index may be written with them
+function agen_ckpt_collect_hdefs!(e, defs::Dict{Symbol,Any})
+    e isa Expr || return nothing
+    if e.head === :(=) && e.args[1] isa Symbol && startswith(string(e.args[1]), "__ihcse_")
+        haskey(defs, e.args[1]) && defs[e.args[1]] != e.args[2] && error("agen_ckpt: the index temporary `$(e.args[1])` is defined twice")
+        defs[e.args[1]] = e.args[2]
+    end
+    foreach(a -> agen_ckpt_collect_hdefs!(a, defs), e.args)
+    return nothing
+end
+
+function agen_ckpt_slot_tape(e, defs::Dict{Symbol,Any}, trips::Vector, s::Symbol)
+    e isa Expr || return e
+    if e.head === :(=) && e.args[1] isa Symbol
+        nm = string(e.args[1])
+        startswith(nm, "__idx_") && return Expr(:(=), e.args[1], agen_fp_slot(agen_fp_inline(e.args[2], defs), trips, s, true))
+        (startswith(nm, "__icse_") || startswith(nm, "__ihcse_")) && return e
+    end
+    if e.head === :ref && agen_ckpt_stack_name(e.args[1])
+        return Expr(:ref, e.args[1], Any[agen_fp_slot(agen_fp_inline(a, defs), trips, s, true) for a in e.args[2:end]]...)
+    end
+    return Expr(e.head, Any[agen_ckpt_slot_tape(a, defs, trips, s) for a in e.args]...)
+end
+
+agen_ckpt_len(a::Symbol) = Symbol("__ckn_", a)
+agen_ckpt_stack(a::Symbol, k::Int) = Symbol(a, k == 1 ? "_ck_stack" : "_ck$(k)_stack")
+agen_ckpt_in(a::Symbol, k::Int) = Symbol(a, k == 1 ? "_cki_stack" : "_cki$(k)_stack")
+agen_ckpt_fin(a::Symbol, k::Int) = Symbol(a, k == 1 ? "_ckf_stack" : "_ckf$(k)_stack")
+agen_ckpt_ent(a::Symbol, k::Int) = Symbol(a, k == 1 ? "_cke_stack" : "_cke$(k)_stack")
+
+# the inputs of a region (arrays it reads and a later statement writes, such scalars): saved once before its forward loop, restored before its reverse loop
+function agen_ckpt_inputs(set, k::Int, restore::Bool)
+    out = Any[]
+    for a in set.in_arrays
+        i = Symbol("__ickin_", a); n = agen_ckpt_len(a); st = agen_ckpt_in(a, k)
+        push!(out, Expr(:for, :($i = 1:$n), Expr(:block, restore ? :($a[$i] = $st[$i]) : :($st[$i] = $a[$i]))))
+    end
+    for v in set.in_scalars
+        f = Symbol("__cki", k, "_", v)
+        push!(out, restore ? :($v = $f) : :($f = $v))
+    end
+    return out
+end
+
+# The state on entry to the region of the scratch arrays that the reverse sweep restores from the tape: saved before the forward loop, put back at the start of the first segment, which
+# the reverse sweep runs last. The pops of that segment then leave them where the plain adjoint does; no other segment needs them (a step covers each before it reads it).
+function agen_ckpt_entry(arrays, k::Int, restore::Bool, s::Symbol = :__ck_none)
+    out = Any[]
+    for a in arrays
+        i = Symbol("__icke_", a); n = agen_ckpt_len(a); st = agen_ckpt_ent(a, k)
+        push!(out, Expr(:for, :($i = 1:$n), Expr(:block, restore ? :($a[$i] = $st[$i]) : :($st[$i] = $a[$i]))))
+    end
+    return restore && !isempty(out) ? Any[Expr(:if, :($s == 1), Expr(:block, out...))] : out
+end
+
+# the variables a statement tree restores from the tape (`v = v_stack[..]`, `v[..] = v_stack[..]`)
+function agen_ckpt_pops!(x, out::Set{Symbol})
+    x isa Expr || return nothing
+    if x.head === :(=) && x.args[2] isa Expr && x.args[2].head === :ref && agen_ckpt_stack_name(x.args[2].args[1])
+        l = x.args[1]
+        l isa Symbol && push!(out, l)
+        l isa Expr && l.head === :ref && l.args[1] isa Symbol && push!(out, l.args[1])
+    end
+    foreach(a -> agen_ckpt_pops!(a, out), x.args)
+    return nothing
+end
+
+# the state of the variables that the reverse sweep never restores, saved before the reverse loop and put back after it: the plain adjoint leaves them as the forward pass did
+function agen_ckpt_final(arrays, scalars, k::Int, restore::Bool)
+    out = Any[]
+    for a in arrays
+        i = Symbol("__ickf_", a); n = agen_ckpt_len(a); st = agen_ckpt_fin(a, k)
+        push!(out, Expr(:for, :($i = 1:$n), Expr(:block, restore ? :($a[$i] = $st[$i]) : :($st[$i] = $a[$i]))))
+    end
+    for v in scalars
+        f = Symbol("__ckf", k, "_", v)
+        push!(out, restore ? :($v = $f) : :($f = $v))
+    end
+    return out
+end
+
+# the statements that save (or restore) the state of a region at the start of segment `s`
+function agen_ckpt_copy(set, kinds, s::Symbol, restore::Bool, k::Int)
+    out = Any[]
+    for a in set.arrays
+        i = Symbol("__ick_", a); n = agen_ckpt_len(a); st = agen_ckpt_stack(a, k)
+        slot = :(($s - 1) * $n + $i)
+        body = restore ? :($a[$i] = $st[$slot]) : :($st[$slot] = $a[$i])
+        push!(out, Expr(:for, :($i = 1:$n), Expr(:block, body)))
+    end
+    for v in set.scalars
+        st = agen_ckpt_stack(v, k)
+        push!(out, restore ? :($v = $st[$s]) : :($st[$s] = $v))
+    end
+    return out
+end
+
+# The sets of the regions of an HVP: every float array and scalar of a set has a tangent (`tgen_shadow`) that the doubled forward writes, so the segment saves it too. A name whose
+# tangent the HVP text does not hold (an inactive variable) has none. Returns (sets, kinds with the tangents, tangent => primal name for the sizes of the stacks).
+function agen_ckpt_hvp_sets(sets::Vector, kinds::Dict{Symbol,Symbol}, text::Expr)
+    syms = Set{Symbol}(); agen_all_symbols!(text, syms)
+    kinds2 = copy(kinds); base = Dict{Symbol,Symbol}()
+    function ext(names)
+        out = Symbol[]
+        for a in names
+            push!(out, a)
+            get(kinds, a, :none) in (:array_float, :scalar_float) || continue
+            d = tgen_shadow(a)
+            d in syms || continue
+            push!(out, d); kinds2[d] = kinds[a]; base[d] = a
+        end
+        return out
+    end
+    return (Any[(arrays = ext(st.arrays), scalars = ext(st.scalars), in_arrays = ext(st.in_arrays), in_scalars = ext(st.in_scalars), scratch = ext(st.scratch)) for st in sets], kinds2, base)
+end
+
+# the checkpointed adjoint from the adjoint of the strip-mined kernel: (initstacks, adjoint)
+function agen_ckpt_rewrite(adj::Expr, init::Expr, regions::Vector, sets::Vector, kinds::Dict{Symbol,Symbol}, kp::Expr; base::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
+    # sizes: the segment count leaves every stack
+    trips = Any[agen_fp_trip(r.nseg) for r in regions]
+    ibody = agen_fp_stmts(init.args[2])
+    any(st -> st isa Expr && st.head === :for, ibody) && error("agen_ckpt: a loop in initstacks (a ragged tape) is not supported")
+    sized = Any[]
+    for st in ibody
+        (st isa Expr && st.head === :return) && continue
+        push!(sized, agen_fp_slot(st, trips, :__ck_none, false))
+    end
+    retnames = Symbol[]
+    ret = ibody[end]
+    (ret isa Expr && ret.head === :return) || error("agen_ckpt: initstacks does not end with a return")
+    ret.args[1] isa Expr && ret.args[1].head === :tuple ? append!(retnames, ret.args[1].args) : push!(retnames, ret.args[1])
+    iparams = Symbol[a for a in init.args[1].args[2:end]]
+    # the variables of each region that the reverse sweep never restores
+    kept = Any[]
+    for (r, set) in zip(regions, sets)
+        rl = Any[]; agen_fp_find_loops!(adj.args[2], L -> (h = agen_fp_header(L); h !== nothing && h.var === r.s && h.step == -1), rl)
+        length(rl) == 1 || error("agen_ckpt: the adjoint holds $(length(rl)) reverse loops over the segment counter `$(r.s)`")
+        pops = Set{Symbol}(); agen_ckpt_pops!(rl[1].args[2], pops)
+        push!(kept, (arrays = vcat(Symbol[a for a in set.arrays if !(a in pops)], set.in_arrays), scalars = vcat(Symbol[v for v in set.scalars if !(v in pops)], set.in_scalars),
+                     entry = Symbol[a for a in set.scratch if a in pops], perseg = Symbol[a for a in set.arrays if !(a in set.scratch)]))
+    end
+    # the checkpoint stacks: `nseg` segments of the state
+    newnames = Symbol[]; lenstmts = Any[]; allocs = Any[]
+    for (r, set, kp_) in zip(regions, sets, kept)
+        any(st -> st isa Expr && st.head === :(=) && st.args[1] === r.nseg, sized) || error("agen_ckpt: initstacks does not define `$(r.nseg)`")
+        for a in kp_.arrays
+            n = agen_ckpt_len(a); stk = agen_ckpt_fin(a, r.number)
+            any(st -> st isa Expr && st.head === :(=) && st.args[1] === n, lenstmts) || push!(lenstmts, :($n = length($(get(base, a, a)))))
+            get(base, a, a) in iparams || push!(iparams, get(base, a, a))
+            T = kinds[a] === :array_int ? :Int64 : :Float64
+            push!(allocs, :($stk = Vector{$T}(undef, $n)))
+            push!(newnames, stk)
+        end
+        for a in set.in_arrays
+            n = agen_ckpt_len(a); stk = agen_ckpt_in(a, r.number)
+            any(st -> st isa Expr && st.head === :(=) && st.args[1] === n, lenstmts) || push!(lenstmts, :($n = length($(get(base, a, a)))))
+            get(base, a, a) in iparams || push!(iparams, get(base, a, a))
+            T = kinds[a] === :array_int ? :Int64 : :Float64
+            push!(allocs, :($stk = Vector{$T}(undef, $n)))
+            push!(newnames, stk)
+        end
+        for a in kp_.perseg
+            n = agen_ckpt_len(a); stk = agen_ckpt_stack(a, r.number)
+            any(st -> st isa Expr && st.head === :(=) && st.args[1] === n, lenstmts) || push!(lenstmts, :($n = length($(get(base, a, a)))))
+            get(base, a, a) in iparams || push!(iparams, get(base, a, a))
+            T = kinds[a] === :array_int ? :Int64 : :Float64
+            push!(allocs, :($stk = Vector{$T}(undef, max(0, $(r.nseg)) * $n)))
+            push!(newnames, stk)
+        end
+        for a in kp_.entry
+            n = agen_ckpt_len(a); stk = agen_ckpt_ent(a, r.number)
+            any(st -> st isa Expr && st.head === :(=) && st.args[1] === n, lenstmts) || push!(lenstmts, :($n = length($(get(base, a, a)))))
+            get(base, a, a) in iparams || push!(iparams, get(base, a, a))
+            T = kinds[a] === :array_int ? :Int64 : :Float64
+            push!(allocs, :($stk = Vector{$T}(undef, $n)))
+            push!(newnames, stk)
+        end
+        for v in set.scalars
+            stk = agen_ckpt_stack(v, r.number)
+            T = kinds[v] === :scalar_int ? :Int64 : :Float64
+            push!(allocs, :($stk = Vector{$T}(undef, max(0, $(r.nseg)))))
+            push!(newnames, stk)
+        end
+    end
+    :ck in iparams || push!(iparams, :ck)
+    guard = :(if ck < 1; error($("$(init.args[1].args[1]): the checkpoint length `ck` must be at least 1")) end)
+    newinit = Expr(:function, Expr(:call, init.args[1].args[1], sort(iparams; by = string)...),
+                   Expr(:block, guard, lenstmts..., sized..., allocs..., emit_return_scalars(vcat(retnames, newnames))))
+    # the adjoint
+    abody = adj.args[2]
+    defs = Dict{Symbol,Any}(); agen_fp_collect_defs!(abody, defs); agen_ckpt_collect_hdefs!(abody, defs)
+    body = abody
+    for (r, set, kp_) in zip(regions, sets, kept)
+        fl = Any[]; agen_fp_find_loops!(body, L -> (h = agen_fp_header(L); h !== nothing && h.var === r.s && h.step === 1), fl)
+        rl = Any[]; agen_fp_find_loops!(body, L -> (h = agen_fp_header(L); h !== nothing && h.var === r.s && h.step == -1), rl)
+        (length(fl) == 1 && length(rl) == 1) || error("agen_ckpt: the adjoint holds $(length(fl)) forward and $(length(rl)) reverse loops over the segment counter `$(r.s)`")
+        fwd = agen_fp_stmts(fl[1].args[2]); rev = agen_fp_stmts(rl[1].args[2])
+        any(agen_ckpt_has_tape, fwd) || error("agen_ckpt: the forward loop holds no tape")
+        notape = agen_ckpt_strip(fwd)
+        agen_ckpt_has_tape(Expr(:block, notape...)) && error("agen_ckpt: a tape statement of the forward loop was not recognised")
+        sf = Any[agen_ckpt_slot_tape(x, defs, trips, r.s) for x in fwd]
+        sr = Any[agen_ckpt_slot_tape(x, defs, trips, r.s) for x in rev]
+        cset = merge(set, (arrays = kp_.perseg,))
+        newf = Expr(:for, fl[1].args[1], Expr(:block, agen_ckpt_copy(cset, kinds, r.s, false, r.number)..., notape...))
+        newr = Expr(:for, rl[1].args[1], Expr(:block, agen_ckpt_copy(cset, kinds, r.s, true, r.number)..., agen_ckpt_entry(kp_.entry, r.number, true, r.s)..., sf..., sr...))
+        body = agen_fp_splice(agen_fp_splice(body, fl[1], Any[agen_ckpt_inputs(set, r.number, false)..., agen_ckpt_entry(kp_.entry, r.number, false)..., newf]), rl[1],
+                              Any[agen_ckpt_final(kp_.arrays, kp_.scalars, r.number, false)..., agen_ckpt_inputs(set, r.number, true)..., newr,
+                                  agen_ckpt_final(kp_.arrays, kp_.scalars, r.number, true)...])
+    end
+    lens = Any[]
+    for set in sets, a in vcat(set.arrays, set.in_arrays)
+        n = agen_ckpt_len(a)
+        any(x -> x.args[1] === n, lens) || push!(lens, :($n = length($a)))
+    end
+    # the tape outside the regions keeps its offsets: they hold the segment count too
+    stmts = Any[agen_ckpt_slot_tape(x, defs, trips, :__ck_none) for x in agen_fp_stmts(body)]
+    newargs = Any[a for a in adj.args[1].args]
+    append!(newargs, newnames)
+    newadj = Expr(:function, Expr(:call, newargs...), Expr(:block, lens..., stmts...))
+    return (initstacks = newinit, adjoint = newadj)
+end
+
+# does the statement tree hold a store into a stack or a tape index; the branch flag of the guard `if v <= hi` of a strip-mined loop is not a tape (`v` is that variable)
+function agen_ckpt_has_tape(x, v::Union{Symbol,Nothing} = nothing)
+    x isa Expr || return false
+    if v !== nothing && x.head === :if && x.args[1] isa Expr && x.args[1].head === :call && length(x.args[1].args) == 3 && x.args[1].args[1] === :<= && x.args[1].args[2] === v
+        for arm in x.args[2:end]
+            for st in agen_fp_stmts(arm)
+                agen_ckpt_is_guard_flag(st) || agen_ckpt_has_tape(st, v) && return true
+            end
+        end
+        return false
+    end
+    agen_ckpt_is_tape_stmt(x) && return true
+    return any(a -> agen_ckpt_has_tape(a, v), x.args)
+end
+
+# a branch flag store (`__idx_branch_stack_k = ...` or `branch_stack[...] = 0|1`)
+function agen_ckpt_is_guard_flag(st)
+    st isa Expr && st.head === :(=) || return false
+    l = st.args[1]
+    l isa Symbol && return startswith(string(l), "__idx_branch_stack_")
+    return l isa Expr && l.head === :ref && l.args[1] isa Symbol && startswith(string(l.args[1]), "branch_stack") && (st.args[2] === 0 || st.args[2] === 1)
+end
+
+# The checkpointed adjoint of `expr`: (initstacks, adjoint, primal_pruned, regions, primal) or `nothing`. `primal` is the strip-mined kernel (its `sig` has `ck` last).
+function agen_ckpt_adjoint(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing, primal_outputs::Bool = true, min_trip::Int = 8, hvp::Bool = false)
+    try
+        return agen_ckpt_adjoint_(expr, independents, dependents, primal_outputs, min_trip, hvp)
+    catch e
+        # a kernel the analysis cannot read, or whose strip-mined adjoint cannot be sized or rewritten, keeps the adjoint without checkpoints
+        (e isa ErrorException && (startswith(e.msg, "agen_ckpt:") || startswith(e.msg, "agen_split_uev!:") || startswith(e.msg, "stade_adjoint: `keep_push_pop = false`") || startswith(e.msg, "stade_hvp: `keep_push_pop = false`") || startswith(e.msg, "agen_adjoint_fixedpoint: the source has"))) || rethrow()
+        @info "$(hvp ? "stade_hvp" : "stade_adjoint"): checkpoint: no region is built: $(first(split(e.msg, "\n")))"
+        return nothing
+    end
+end
+
+# The checkpointed adjoint, or with `hvp = true` the checkpointed HVP (the fields of the result are `adjoint` and `initstacks` either way; the HVP text is in `adjoint`).
+function agen_ckpt_adjoint_(expr::Expr, independents::Union{Vector{Symbol},Nothing}, dependents::Union{Vector{Symbol},Nothing}, primal_outputs::Bool, min_trip::Int, hvp::Bool = false)
+    who = hvp ? "stade_hvp" : "stade_adjoint"
+    kernel = parse_override_indep_dep(parse_kernel(expr), independents, dependents)
+    (cands, reasons) = agen_ckpt_candidates(expr, kernel; min_trip = min_trip)
+    for r in reasons; @info "$who: checkpoint: $r"; end
+    while !isempty(cands)
+        (kp, regions) = agen_ckpt_strip_mine(expr, cands)
+        kpk = parse_override_indep_dep(parse_kernel(kp), independents, dependents)
+        found = agen_fp_detect(kp, kpk.sig.kinds; kernel = kpk)
+        if isempty(found)
+            raw = hvp ? agen_hvp_unrolled(kp; independents = independents, dependents = dependents, keep_push_pop = false, fuse_ii_loops = false) :
+                        agen_adjoint_unrolled(kp; independents = independents, dependents = dependents, keep_push_pop = false, fuse_ii_loops = false, primal_outputs = primal_outputs)
+        else
+            # a solve loop in the kernel: the fixed-point reverse of the strip-mined kernel, with the one-slot tape of each instance
+            why = unique(vcat([agen_fp_refusal(d) for d in found]...))
+            isempty(why) || error("agen_ckpt: the kernel has a solve loop that does not take the fixed-point reverse: $(join(why, "; "))")
+            primal_outputs || error("agen_ckpt: a kernel with a solve loop needs primal_outputs = true")
+            raw = hvp ? agen_hvp_fixedpoint(kp; independents = independents, dependents = dependents) : agen_adjoint_fixedpoint(kp; independents = independents, dependents = dependents)
+        end
+        rawtext = hvp ? raw.hvp : raw.adjoint
+        # a region with no tape in its forward loop saves nothing: it is dropped and the adjoint is generated again
+        notape = Int[]
+        for r in regions
+            fl = Any[]; agen_fp_find_loops!(rawtext, L -> (h = agen_fp_header(L); h !== nothing && h.var === r.s && h.step === 1), fl)
+            (length(fl) == 1 && agen_ckpt_has_tape(fl[1], r.var)) || push!(notape, r.number)
+        end
+        if !isempty(notape)
+            for k in notape; @info "$who: checkpoint: the loop over `$(regions[k].var)` holds no tape, it is not a region"; end
+            cands = [c for (k, c) in enumerate(cands) if !(k in notape)]
+            continue
+        end
+        sets = [agen_ckpt_set(expr, kernel, c) for c in cands]
+        kinds = kpk.sig.kinds; base = Dict{Symbol,Symbol}()
+        hvp && ((sets, kinds, base) = agen_ckpt_hvp_sets(sets, kinds, rawtext))
+        w = agen_ckpt_rewrite(rawtext, raw.initstacks, regions, sets, kinds, kp; base = base)
+        return (initstacks = w.initstacks, adjoint = w.adjoint, primal_pruned = hvp ? true : raw.primal_pruned, regions = regions, sets = sets, primal = kp)
+    end
+    return nothing
+end
+
+# stade_adjoint with `checkpoint = true`: the checkpointed adjoint when the flags allow it, else `nothing` with one @info line that gives the reason
+function agen_ckpt_adjoint_or_nothing(expr::Expr, keep_push_pop::Bool, fuse_ii_loops::Bool, primal_outputs::Bool,
+                                      independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing; hvp::Bool = false)
+    who = hvp ? "stade_hvp" : "stade_adjoint"; what = hvp ? "HVP" : "adjoint"
+    why = keep_push_pop ? "keep_push_pop = true (the checkpointed $what needs keep_push_pop = false)" :
+          fuse_ii_loops ? "fuse_ii_loops = true (the checkpointed $what needs no fusion)" : nothing
+    if why !== nothing
+        @info "$who: `$(expr.args[1].args[1])` keeps its $what without checkpoints: $why"
+        return nothing
+    end
+    r = try agen_ckpt_adjoint(expr; independents = independents, dependents = dependents, primal_outputs = primal_outputs, hvp = hvp)
+        catch e
+            (e isa ErrorException && startswith(e.msg, "agen_ckpt:")) || rethrow()
+            @info "$who: `$(expr.args[1].args[1])` keeps its $what without checkpoints: $(e.msg)"
+            return nothing
+        end
+    if r === nothing
+        @info "$who: `$(expr.args[1].args[1])` has no loop that can be a region, the $what has no checkpoints"
+        return nothing
+    end
+    @info "$who: `$(expr.args[1].args[1])` takes checkpoints: $(length(r.regions)) region(s), the last argument `ck` is the segment length"
+    return r
+end
+
+# The validators check the unrolled adjoint. For a kernel on which stade_adjoint takes the fixed-point reverse they say so once: that adjoint is the derivative of the
+# limit, which a finite difference at the baseline's random tolerance, or the exact identity with the tangent, does not check (test/validate_fixedpoint.jl does, at a tight tolerance).
+function agen_fp_validator_note(expr::Expr, keep_push_pop::Bool, fuse_ii_loops::Bool)
+    kernel = parse_kernel(expr)
+    found = agen_fp_detect(expr, kernel.sig.kinds)
+    (!isempty(found) && !keep_push_pop && !fuse_ii_loops && all(d -> isempty(agen_fp_refusal(d)), found)) || return nothing
+    @info "`$(kernel.sig.name)`: stade_adjoint takes the fixed-point reverse for this kernel and flags, and this validator checks the unrolled adjoint (a converged loop's fixed-point adjoint is the derivative of the limit, not of the iterations that ran)"
+    return nothing
+end
+
+function stade_adjoint_file(in_path::String, out_path::String; keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true, checkpoint::Bool=false)
     kernels = io_read_kernel_corpus(in_path)
     entry_name = io_corpus_entry_name(in_path, kernels)
     inlined = inl_inline_calls(kernels)
-    generated = stade_adjoint(inlined[entry_name]; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops, primal_outputs = primal_outputs)
+    generated = stade_adjoint(inlined[entry_name]; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops, primal_outputs = primal_outputs, checkpoint = checkpoint)
+    # a checkpointed adjoint takes the segment length `ck` as its last argument: the primal written beside it is the strip-mined kernel, which takes it too
+    hasproperty(generated, :regions) && (inlined[entry_name] = generated.primal)
     primal_outputs || generated.primal_pruned || @info "primal_outputs = false: the backward sweep of $(entry_name) had no primal statement to drop, so it is generated as with primal_outputs = true"
+    keep_push_pop || (note = agen_host_stack_note(parse_kernel(inlined[entry_name]), generated.adjoint)) === nothing || @info note
     io_write_kernel_corpus_file(out_path, Dict(entry_name => inlined[entry_name]), Dict(entry_name => Expr[generated.initstacks, generated.adjoint]))
     return out_path
 end
 
-function stade_hvp_file(in_path::String, out_path::String; keep_push_pop::Bool=true, fuse_ii_loops::Bool=false)
+function stade_hvp_file(in_path::String, out_path::String; keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, checkpoint::Bool=false)
     kernels = io_read_kernel_corpus(in_path)
     entry_name = io_corpus_entry_name(in_path, kernels)
     inlined = inl_inline_calls(kernels)
-    generated = stade_hvp(inlined[entry_name]; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+    generated = stade_hvp(inlined[entry_name]; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops, checkpoint = checkpoint)
+    # a checkpointed HVP takes the segment length `ck` as its last kernel argument: the primal written beside it is the strip-mined kernel
+    hasproperty(generated, :regions) && (inlined[entry_name] = generated.primal)
+    keep_push_pop || (note = agen_host_stack_note(parse_kernel(inlined[entry_name]), generated.hvp)) === nothing || @info note
     io_write_kernel_corpus_file(out_path, Dict(entry_name => inlined[entry_name]), Dict(entry_name => Expr[generated.initstacks, generated.hvp]))
     return out_path
 end
@@ -18520,7 +21490,7 @@ function cgen_colblock_apply(host::Expr, kernels::Vector{Expr}, backend; minN::I
 end
 
 function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(),
-                   warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, init_hosts = nothing)
+                   warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, init_hosts = nothing, serial_loops::Bool = true, glue_kernels::Bool = true)
     shared_private === false && (backend = merge(backend, (shared_private = false,)))
     coarsen > 1 && backend.kernel_tag == "cuda" && (backend = merge(backend, (coarsen = Int(coarsen), coarsen_min = Int(coarsen_min), coarsen_fill = Int(coarsen_fill), coarsen_occ = Float64(coarsen_occ))))
     shared_private isa Bool || (backend = merge(backend, (private_min_ratio = Int(shared_private),)))
@@ -18529,17 +21499,22 @@ function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:Abstrac
     sync_free_reduce || (backend = merge(backend, (sync_free_reduce = false,)))
     reduce_block || (backend = merge(backend, (reduce_block = false,)))
     p = precision === nothing ? backend.default_precision : precision
+    # the serial track is written for CUDA and Float64: its UInt64 box holds the bits of a Float64
+    serial_on = serial_loops && backend.kernel_tag == "cuda" && p === Float64
+    glue_on = glue_kernels && backend.kernel_tag == "cuda" && p === Float64
+    serial_on && (backend = merge(backend, (serial_loops = true,)))
     if backend.precision_locked && p !== backend.default_precision
         error("stade_gpu: backend `$(backend.kernel_tag)` only supports precision=$(backend.default_precision) (got $(p)) -- $(backend.precision_lock_reason)")
     end
-    dead_scalars && (expr = cgen_dead_pops(expr, init_hosts))
+    split_half = cgen_split_half(expr)
+    dead_scalars && !(split_half in (:fwd, :fixedpoint)) && (expr = cgen_dead_pops(expr, init_hosts))
     merge_accum && (expr = cgen_merge_accum(expr))
     plan = cgen_emit(cgen_gather_stencil(cgen_ingest(expr), gather_stencil), backend; reduction_threshold)
     host, kernels = plan.host, plan.kernels
     dead_scalars && (kernels = Expr[cgen_dead_scalars(k, inbounds) for k in kernels])
     backend.kernel_tag == "cuda" && dead_scalars && reuse_stored >= 1 && ((host, kernels) = cgen_reuse_stored(host, kernels, backend; inbounds))
     dead_stacks = Symbol[]; compact_stacks = Dict{Symbol,Any}(); stack_init = nothing
-    backend.kernel_tag == "cuda" && dead_scalars && dead_stack >= 1 && ((host, kernels, dead_stacks, compact_stacks, stack_init) = cgen_dead_stack_apply(host, kernels, backend; inbounds, init_hosts, compact_ok = dead_stack >= 2))
+    backend.kernel_tag == "cuda" && dead_scalars && dead_stack >= 1 && split_half === nothing && ((host, kernels, dead_stacks, compact_stacks, stack_init) = cgen_dead_stack_apply(host, kernels, backend; inbounds, init_hosts, compact_ok = dead_stack >= 2))
     empty_launches = Symbol[]
     backend.kernel_tag == "cuda" && skip_empty && ((host, kernels, empty_launches) = cgen_skip_empty(host, kernels, backend))
     fresh = Symbol[]
@@ -18548,16 +21523,30 @@ function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:Abstrac
     backend.kernel_tag == "cuda" && split_reduce >= 2 && ((host, kernels) = cgen_split_apply(host, kernels, Int(split_reduce), backend; min_inner = Int(split_min_inner), max_out = Int(split_max_out), gather = Int(split_gather), fallback = Int(split_fallback), coalesce = split_coalesce))
     backend.kernel_tag == "cuda" && row_block >= 1 && ((host, kernels) = cgen_rowblock_apply(host, kernels, backend; minN = Int(row_block)))
     backend.kernel_tag == "cuda" && col_block >= 1 && ((host, kernels) = cgen_colblock_apply(host, kernels, backend; minN = Int(col_block)))
+    helpers = plan.helpers
+    if serial_on
+        nk0 = length(kernels)
+        (host, kernels, shelp) = cgen_serial_apply(host, kernels, backend)
+        helpers = vcat(helpers, shelp)
+        # the serial kernels are new: they get the dead-scalar pass the other kernels got before the later passes
+        dead_scalars && (kernels = Expr[i > nk0 ? cgen_dead_scalars(k, inbounds) : k for (i, k) in enumerate(kernels)])
+    end
+    if glue_on
+        nk0 = length(kernels)
+        (host, kernels) = cgen_glue_apply(host, kernels, backend)
+        dead_scalars && (kernels = Expr[i > nk0 ? cgen_dead_scalars(k, inbounds) : k for (i, k) in enumerate(kernels)])
+    end
     fresh_check && (host = cgen_fresh_check(host, fresh))
+    host = cgen_guard_prepend(cgen_fp_raise_append(host, backend.allowscalar_macro), expr)
     inbounds && (kernels = Expr[cgen_inbounds_wrap(k) for k in kernels])
-    p === Float64 && return (host = host, kernels = kernels, helpers = plan.helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
+    p === Float64 && return (host = host, kernels = kernels, helpers = helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
     return (host = cgen_convert_precision(host, p),
             kernels = Expr[cgen_convert_precision(k, p) for k in kernels], helpers = plan.helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
 end
 
 stade_cuda(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true,
-           sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256) =
-    stade_gpu(expr, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block)
+           sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
+    stade_gpu(expr, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels)
 stade_amdgpu(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
     stade_gpu(expr, cgen_backend_amdgpu(); precision, reduction_threshold, inbounds, dead_scalars)
 stade_metal(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
@@ -18569,7 +21558,7 @@ stade_metal(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothi
 # reduction emits BOTH an atomic-accumulate kernel and a mapreduce call, and picks between them at run time on the
 # loop's own trip count; reduction_threshold sets where that switch happens.
 function stade_gpu_file(in_path::String, out_path::String, backend; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(),
-                        warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256)
+                        warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
     defs = io_read_kernel_bundle(in_path)
     kernels = Expr[]
     hosts = Expr[]
@@ -18579,7 +21568,7 @@ function stade_gpu_file(in_path::String, out_path::String, backend; precision::U
     # two functions that take stacks may share one `initstacks_*`: neither may change it then
     nclaim = count(d -> d isa Expr && d.args[1] isa Expr && !startswith(string(d.args[1].args[1]), "initstacks_") && any(a -> a isa Symbol && endswith(string(a), "_stack"), d.args[1].args[2:end]), defs)
     for expr in defs
-        plan = stade_gpu(expr, backend; precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, init_hosts = (nclaim > 1 ? nothing : inits))
+        plan = stade_gpu(expr, backend; precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels, init_hosts = (nclaim > 1 ? nothing : inits))
         append!(kernels, plan.kernels)
         push!(hosts, plan.host)
         for h in plan.helpers
@@ -18599,8 +21588,8 @@ function stade_gpu_file(in_path::String, out_path::String, backend; precision::U
 end
 
 stade_cuda_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true,
-                sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256) =
-    stade_gpu_file(in_path, out_path, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block)
+                sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
+    stade_gpu_file(in_path, out_path, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels)
 stade_amdgpu_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
     stade_gpu_file(in_path, out_path, cgen_backend_amdgpu(); precision, reduction_threshold, inbounds, dead_scalars)
 stade_metal_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
@@ -18611,15 +21600,22 @@ stade_metal_file(in_path::String, out_path::String; precision::Union{Nothing, Ty
 # locked default here for the same reason: Float64 unless the caller asks otherwise.
 # On JACC a matched reduction becomes one
 # JACC.@parallel_reduce call instead of @parallel_for + Atomix.@atomic.
-function stade_jacc(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = false, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64, init_hosts = nothing)
-    dead_scalars && jacc_dead_pops && (expr = cgen_dead_pops(expr, init_hosts))
+function stade_jacc(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = true, jacc_async_wait::Bool = true, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64, glue_kernels::Bool = true, init_hosts = nothing)
+    dead_scalars && jacc_dead_pops && !(cgen_split_half(expr) in (:fwd, :fixedpoint)) && (expr = cgen_dead_pops(expr, init_hosts))
     merge_accum && (expr = cgen_merge_accum(expr))
     plan = jgen_emit(cgen_gather_stencil(cgen_ingest(expr), gather_stencil); reduction_threshold, hoist_atomics)
     host = plan.host
     kernels = dead_scalars ? Expr[cgen_dead_scalars(k, inbounds) for k in plan.kernels] : plan.kernels
     jacc_contraction >= 1 && ((host, kernels) = jgen_contraction_apply(host, kernels; cmin = Int(jacc_contraction), fill = Int(jacc_tile_fill)))
     split_reduce >= 2 && ((host, kernels) = jgen_split_apply(host, kernels, Int(split_reduce); min_inner = Int(split_min_inner), max_out = Int(split_max_out), fallback = Int(split_fallback), coalesce = split_coalesce))
+    if glue_kernels && (precision === nothing || precision === Float64)
+        nk0 = length(kernels)
+        (host, kernels) = cgen_glue_apply(host, kernels, jgen_glue_backend(); jacc = true)
+        dead_scalars && (kernels = Expr[i > nk0 ? cgen_dead_scalars(k, inbounds) : k for (i, k) in enumerate(kernels)])
+    end
     jacc_async && (host = jgen_async_launches(host))
+    jacc_async && jacc_async_wait && (host = jgen_async_exit_wait(host))
+    host = cgen_guard_prepend(cgen_fp_raise_append(host, jgen_default_allowscalar_macro()), expr)
     warp_atomics && (kernels = Expr[jgen_contraction_tile_kernel(k) ? k : jgen_warp_atomics(k) for k in kernels])
     inbounds && (kernels = Expr[cgen_inbounds_wrap(k) for k in kernels])
     helpers = any(k -> cgen_expr_calls(k, cgen_warp_add_name()), kernels) ? cgen_warp_helper_exprs(; jacc = true) : Expr[]
@@ -18629,7 +21625,7 @@ function stade_jacc(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}}
             kernels = Expr[cgen_convert_precision(k, p) for k in kernels], helpers = helpers)
 end
 
-function stade_jacc_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = false, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64)
+function stade_jacc_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = true, jacc_async_wait::Bool = true, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64, glue_kernels::Bool = true)
     defs = io_read_kernel_bundle(in_path)
     kernels = Expr[]
     hosts = Expr[]
@@ -18638,7 +21634,7 @@ function stade_jacc_file(in_path::String, out_path::String; precision::Union{Not
     nclaim = count(d -> d isa Expr && d.args[1] isa Expr && !startswith(string(d.args[1].args[1]), "initstacks_") && any(a -> a isa Symbol && endswith(string(a), "_stack"), d.args[1].args[2:end]), defs)
     inits = Dict{Symbol,Expr}(d.args[1].args[1] => d for d in defs if d isa Expr && d.head === :function && d.args[1] isa Expr && d.args[1].head === :call && startswith(string(d.args[1].args[1]), "initstacks_"))
     for expr in defs
-        plan = stade_jacc(expr; precision, reduction_threshold, hoist_atomics, gather_stencil, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_coalesce, warp_atomics, jacc_async, jacc_contraction, jacc_dead_pops, jacc_tile_fill, init_hosts = (nclaim > 1 ? nothing : inits))
+        plan = stade_jacc(expr; precision, reduction_threshold, hoist_atomics, gather_stencil, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_coalesce, warp_atomics, jacc_async, jacc_async_wait, jacc_contraction, jacc_dead_pops, jacc_tile_fill, init_hosts = (nclaim > 1 ? nothing : inits), glue_kernels)
         for h in plan.helpers
             any(x -> x == h, helpers) || push!(helpers, h)
         end
@@ -18716,7 +21712,9 @@ function stade_validate_dotprod_file(in_path::String; yaml_path::Union{String,No
     baseline = io_read_baseline_yaml(yp)
     val_coerce_int_arrays!(kernel, baseline.values)
     tangent_expr = stade_tangent(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
-    adjoint_out = stade_adjoint(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+    agen_fp_validator_note(primal_expr, keep_push_pop, fuse_ii_loops)
+    # the exact identity <Yb, J Xd> = <J' Yb, Xd> holds for the unrolled adjoint, not for the fixed-point one (the derivative of the limit): the baseline check covers that one
+    adjoint_out = agen_adjoint_unrolled(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
     stack_names = Symbol[a for a in adjoint_out.initstacks.args[1].args[2:end]]
     return val_validate_dotprod(kernel, tangent_expr, adjoint_out, baseline;
                                  trials = trials, rtol = rtol, stack_arg_names = stack_names)
@@ -18736,7 +21734,8 @@ function stade_validate_from_baseline(mode::Symbol, in_path::String, yaml_path::
         return val_validate_tangent(kernel, primal_expr, tangent_expr, baseline;
                                      trials = trials, epsilon = epsilon, rtol = rtol)
     elseif mode == :adjoint
-        adjoint_out = stade_adjoint(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+        agen_fp_validator_note(primal_expr, keep_push_pop, fuse_ii_loops)
+        adjoint_out = agen_adjoint_unrolled(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
 # Under keep_push_pop=false, initstacks_*'s own signature is whatever agen_emit built it with -- read it back from
 # the generated Expr rather than recomputing it here, so this can never drift from what agen_init_emit decided. NB:
 # Symbol.(...) on an empty Any[] yields Vector{Any}, not Vector{Symbol}, so a kernel whose indexed-mode initstacks_*
@@ -18747,8 +21746,9 @@ function stade_validate_from_baseline(mode::Symbol, in_path::String, yaml_path::
         return val_validate_adjoint(kernel, primal_expr, adjoint_out, baseline;
                                      trials = trials, epsilon = epsilon, rtol = rtol, stack_arg_names = stack_arg_names)
     else
-        adjoint_out = stade_adjoint(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
-        hvp_out = stade_hvp(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+        # the HVP differentiates the unrolled adjoint and shares its stacks: the oracle is that adjoint, not the fixed-point one
+        adjoint_out = agen_adjoint_unrolled(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
+        hvp_out = agen_hvp_unrolled(primal_expr; keep_push_pop = keep_push_pop, fuse_ii_loops = fuse_ii_loops)
 # NB: Symbol.(...) on an empty Any[] yields Vector{Any}, not Vector{Symbol}, so a kernel
 # whose indexed-mode initstacks_* takes no arguments (no stacks at all) tripped the
 # stack_arg_names::Vector{Symbol} keyword's type assertion. The typed comprehension is what
@@ -18766,14 +21766,16 @@ end
 # once, hand-edit the result, then validate repeatedly against it.
 function stade_generate_baseline_file(in_path::String; yaml_path::Union{String,Nothing} = nothing,
                                        scale::Float64 = 1.0, int_lo::Int = 3, int_hi::Int = 5,
-                                       grow_max::Int = 512,
+                                       grow_max::Int = 512, max_output_magnitude::Float64 = 1e6,
                                        self_check::Bool = true,
-                                       divisible_by::Union{Dict{Symbol,Int},Nothing} = nothing)
+                                       divisible_by::Union{Dict{Symbol,Int},Nothing} = nothing,
+                                       int_pin::Union{Dict{Symbol,Int},Nothing} = nothing,
+                                       float_range::Union{Dict{Symbol,Tuple{Float64,Float64}},Nothing} = nothing)
     primal_expr = io_read_corpus_entry(in_path)
     kernel = parse_kernel(primal_expr)
     baseline = val_generate_baseline(kernel, primal_expr; scale = scale, int_lo = int_lo, int_hi = int_hi,
-                                      grow_max = grow_max,
-                                      self_check = self_check, divisible_by = divisible_by)
+                                      grow_max = grow_max, max_output_magnitude = max_output_magnitude,
+                                      self_check = self_check, divisible_by = divisible_by, int_pin = int_pin, float_range = float_range)
     yp = yaml_path === nothing ? io_default_yaml_path(in_path) : yaml_path
     io_write_baseline_yaml(yp, kernel.sig.name, baseline.int_args, baseline.values)
     return yp
@@ -19192,7 +22194,7 @@ function stade_validate_gpu_file(in_path::String, out_path::String, backend;
                                   keep_push_pop::Bool = false, fuse_ii_loops::Bool = false,
                                   mode::Symbol = :adjoint,
                                   reduction_threshold::Int = cgen_reduction_threshold_default(),
-                                  warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256)
+                                  warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
     keep_push_pop &&
         error("stade_validate_gpu_file: keep_push_pop=true has no GPU target -- :stack mode's push!/pop! is inherently host-only")
     mode in (:adjoint, :hvp) ||
@@ -19204,15 +22206,15 @@ function stade_validate_gpu_file(in_path::String, out_path::String, backend;
     baseline = io_read_baseline_yaml(yp)
     val_coerce_int_arrays!(kernel, baseline.values)
 
-    gen_out = mode == :hvp ? stade_hvp(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops) :
-                             stade_adjoint(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops)
-    gpu_init = stade_gpu(gen_out.initstacks, backend; warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block)
+    gen_out = mode == :hvp ? agen_hvp_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops) :
+                             agen_adjoint_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops)
+    gpu_init = stade_gpu(gen_out.initstacks, backend; warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels)
     # reduction_threshold reaches the GPU parity oracle. Without it the choice had
     # no test that ran on a device: validate_corpus is CPU and
     # validate_offload counts loops. That is how a `dot` call no cuBLAS on
     # this cluster can execute, and a whole-array lowering of a partial
     # range, both survived in emitted code.
-    gpu_gen  = stade_gpu(mode == :hvp ? gen_out.hvp : gen_out.adjoint, backend; reduction_threshold = reduction_threshold, warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block, init_hosts = Dict{Symbol,Expr}(gpu_init.host.args[1].args[1] => gpu_init.host))
+    gpu_gen  = stade_gpu(mode == :hvp ? gen_out.hvp : gen_out.adjoint, backend; reduction_threshold = reduction_threshold, warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels, init_hosts = Dict{Symbol,Expr}(gpu_init.host.args[1].args[1] => gpu_init.host))
     gpu_init = merge(gpu_init, (host = cgen_shrink_stacks(gpu_init.host, gpu_gen.dead_stacks, gpu_gen.compact_stacks),))
     stack_arg_names = Symbol[a for a in gen_out.initstacks.args[1].args[2:end]]
     seeds = [val_random_values_like(kernel, baseline.values) for _ in 1:trials]
@@ -19269,7 +22271,7 @@ function stade_validate_jacc_file(in_path::String, out_path::String;
                                    self_check::Bool = true,
                                    keep_push_pop::Bool = false, fuse_ii_loops::Bool = false,
                                    mode::Symbol = :adjoint,
-                                   reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = false, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64)
+                                   reduction_threshold::Int = cgen_reduction_threshold_default(), hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, inbounds::Bool = true, dead_scalars::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_coalesce::Bool = true, warp_atomics::Bool = true, jacc_async::Bool = true, jacc_async_wait::Bool = true, glue_kernels::Bool = true, jacc_contraction::Integer = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Integer = 64)
     keep_push_pop &&
         error("stade_validate_jacc_file: keep_push_pop=true has no GPU target -- :stack mode's push!/pop! is inherently host-only")
     mode in (:adjoint, :hvp) ||
@@ -19281,11 +22283,11 @@ function stade_validate_jacc_file(in_path::String, out_path::String;
     baseline = io_read_baseline_yaml(yp)
     val_coerce_int_arrays!(kernel, baseline.values)
 
-    gen_out = mode == :hvp ? stade_hvp(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops) :
-                             stade_adjoint(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops)
+    gen_out = mode == :hvp ? agen_hvp_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops) :
+                             agen_adjoint_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops)
     backend = val_jacc_backend()
-    jacc_init = stade_jacc(gen_out.initstacks; hoist_atomics = hoist_atomics, gather_stencil = gather_stencil, inbounds = inbounds, dead_scalars = dead_scalars, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_coalesce = split_coalesce, warp_atomics = warp_atomics, jacc_async = jacc_async, jacc_contraction = jacc_contraction)
-    jacc_gen  = stade_jacc(mode == :hvp ? gen_out.hvp : gen_out.adjoint; reduction_threshold = reduction_threshold, hoist_atomics = hoist_atomics, gather_stencil = gather_stencil, inbounds = inbounds, dead_scalars = dead_scalars, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_coalesce = split_coalesce, warp_atomics = warp_atomics, jacc_async = jacc_async, jacc_contraction = jacc_contraction, jacc_dead_pops = jacc_dead_pops, jacc_tile_fill = jacc_tile_fill, init_hosts = Dict{Symbol,Expr}(gen_out.initstacks.args[1].args[1] => gen_out.initstacks))
+    jacc_init = stade_jacc(gen_out.initstacks; hoist_atomics = hoist_atomics, gather_stencil = gather_stencil, inbounds = inbounds, dead_scalars = dead_scalars, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_coalesce = split_coalesce, warp_atomics = warp_atomics, glue_kernels = glue_kernels, jacc_async = jacc_async, jacc_async_wait = jacc_async_wait, jacc_contraction = jacc_contraction)
+    jacc_gen  = stade_jacc(mode == :hvp ? gen_out.hvp : gen_out.adjoint; reduction_threshold = reduction_threshold, hoist_atomics = hoist_atomics, gather_stencil = gather_stencil, inbounds = inbounds, dead_scalars = dead_scalars, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_coalesce = split_coalesce, warp_atomics = warp_atomics, jacc_async = jacc_async, jacc_async_wait = jacc_async_wait, jacc_contraction = jacc_contraction, jacc_dead_pops = jacc_dead_pops, jacc_tile_fill = jacc_tile_fill, glue_kernels = glue_kernels, init_hosts = Dict{Symbol,Expr}(gen_out.initstacks.args[1].args[1] => gen_out.initstacks))
     stack_arg_names = Symbol[a for a in gen_out.initstacks.args[1].args[2:end]]
     seeds = [val_random_values_like(kernel, baseline.values) for _ in 1:trials]
     tan_seeds   = mode == :hvp ? [val_random_values_like(kernel, baseline.values) for _ in 1:trials] : Any[]

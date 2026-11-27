@@ -34,8 +34,8 @@ function validate_ii_coverage(dir::String = joinpath(@__DIR__, "val-corpus"))
     # ii_multiversion: 0.4.4 classified two of its loops and produced a wrong adjoint (the weight scalar is reassigned per tap).
     CEILINGS = Dict{String,Int}("idm_src_consume" => 0, "ii_multiversion" => 0)
     EXPECTED = Dict{String,Int}(
-        "idm_slots" => 0, "idm_zerotrip" => 0, "idm_acc_two" => 0, "idm_tile" => 2, "idm_dup_write" => 0,
-        "idm_refuse_cond_read" => 0, "idm_refuse_scalar_read" => 0, "idm_refuse_consume_gap" => 0,
+        "remat_unused_stack" => 0, "idm_slots" => 0, "idm_zerotrip" => 0, "idm_acc_two" => 0, "idm_tile" => 2, "idm_dup_write" => 0,
+        "idm_refuse_cond_read" => 0, "idm_refuse_cond_read_nl" => 0, "idm_refuse_scalar_read" => 0, "idm_refuse_consume_gap" => 0,
         "idm_src_consume" => 0, "idm_cse_acc" => 0, "idm_gather_rmw" => 0, "idm_overlap_plain" => 0, "ii_multiversion" => 0,
         "so_carry" => 0, "so_hostread" => 0, "so_inner" => 0, "so_liveout" => 0, "so_tile" => 0,
         "if_scalar_rewrite" => 0, "remat_shapes" => 0,
@@ -74,7 +74,7 @@ function validate_ii_coverage(dir::String = joinpath(@__DIR__, "val-corpus"))
         "windowed_relax_retire" => 0,
         # baselines added for 30 kernels that had none (measured with v0.4.14); asnap_* kernels pin array-snapshot shapes, whose loops mostly stay unclassified
         "asnap_2d" => 0, "asnap_condread" => 0, "asnap_direct" => 0, "asnap_ifwrite" => 0, "asnap_ii" => 1, "asnap_nameclash" => 0,
-        "asnap_nested" => 0, "asnap_nestedboth" => 0, "asnap_ok" => 0, "asnap_outside" => 0, "asnap_ragged" => 0, "asnap_readbefore" => 0,
+        "asnap_nested" => 0, "asnap_nestedboth" => 0, "asnap_noscatter" => 0, "asnap_ok" => 0, "asnap_outside" => 0, "asnap_ragged" => 0, "asnap_readbefore" => 0,
         "asnap_readbetween" => 0, "asnap_selfnl" => 0, "asnap_slice" => 0, "asnap_twoarrays" => 0, "asnap_zerocover" => 0, "asnap_zerotrip" => 0,
         "early_stage_offset" => 0, "if_in_outer_loop" => 1, "if_scalar_then_if" => 0, "if_scalar_then_loop_if" => 0, "if_top_scalar" => 0,
         # hoist_* (v0.4.25) and lin_* (v0.4.27) had no baseline; all are measured at 0 classified loops: the hoist kernels accumulate into shared bins, the lin_* loops carry or alias their arrays
