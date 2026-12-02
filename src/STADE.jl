@@ -9887,13 +9887,46 @@ end
 # A write index built from the loop variable by `mod`/`rem`, with no `div` beside it (the digits of a fused nest come in pairs), no array read
 # and no dimension that is the loop variable itself: two iterations reach one element once the trip count passes the modulus.
 # Equal read and write indices then do not make the iterations independent, so such an array must be accumulate-only.
-function cgen_writes_collide_by_mod(widxs, defs::Dict{Symbol,Any}, loopvar::Symbol)
+function cgen_writes_collide_by_mod(widxs, defs::Dict{Symbol,Any}, loopvar::Symbol, bounds = nothing)
     for w in widxs
         ex = Any[cgen_expand_scalar_defs(e, defs, 8) for e in w]
         any(e -> e === loopvar, ex) && continue
+        any(e -> cgen_mod_one_to_one(e, loopvar, bounds, defs), ex) && continue
         info = (mod = Ref(false), dv = Ref(false), ref = Ref(false), lv = Ref(false))
         for e in ex; cgen_mod_scan!(e, loopvar, info); end
         info.mod[] && info.lv[] && !info.dv[] && !info.ref[] && return true
+    end
+    return false
+end
+
+# `mod(loopvar + c, m) + k` (c and k integer literals) is one-to-one over a loop that visits at most m consecutive values, since m consecutive
+# integers have distinct residues mod m. The loop is `lo:hi` with an integer `lo >= 1` and `hi` the modulus, or `hi:-1:lo` with `hi` the
+# modulus and an integer `lo >= 1` (the reversed sweep), or three integer literals with a trip count within the modulus.
+function cgen_mod_one_to_one(e, loopvar::Symbol, bounds, defs::Dict{Symbol,Any})
+    bounds === nothing && return false
+    while e isa Expr && e.head == :call && e.args[1] in (:+, :-) && length(e.args) == 3
+        if e.args[1] == :+ && e.args[2] isa Integer; e = e.args[3]
+        elseif e.args[3] isa Integer; e = e.args[2]
+        else break
+        end
+    end
+    e isa Expr && e.head == :call && e.args[1] === :mod && length(e.args) == 3 || return false
+    x = e.args[2]; m = e.args[3]
+    while x isa Expr && x.head == :call && x.args[1] in (:+, :-) && length(x.args) == 3
+        if x.args[1] == :+ && x.args[2] isa Integer; x = x.args[3]
+        elseif x.args[3] isa Integer; x = x.args[2]
+        else break
+        end
+    end
+    x === loopvar || return false
+    (lo, step, hi) = bounds
+    m = cgen_expand_scalar_defs(m, defs, 8)   # the header bounds run before the body, so only the modulus reads the body's scalars
+    if lo isa Integer && hi isa Integer && m isa Integer && step in (1, -1)
+        return m >= 1 && abs(hi - lo) + 1 <= m
+    elseif step == 1
+        return lo isa Integer && lo >= 1 && hi == m
+    elseif step == -1
+        return hi isa Integer && hi >= 1 && lo == m
     end
     return false
 end
@@ -9962,7 +9995,7 @@ function cgen_split_loop_gate(body::Vector{NamedTuple}, loopvar::Symbol, known_c
     idiom = false
     for (arr, widxs) in summary.writes
         ridxs = get(summary.reads, arr, Any[])
-        collide = cgen_writes_collide_by_mod(widxs, merge(summary.defs, cgen_nested_scalar_defs(body)), loopvar)
+        collide = cgen_writes_collide_by_mod(widxs, merge(summary.defs, cgen_nested_scalar_defs(body)), loopvar, bounds)
         !collide && cgen_array_ok_strict(body, arr, widxs, ridxs, loopvar, summary.defs) && continue
         cgen_array_sliced_by_decoded_loopvar(widxs, ridxs, body, summary.defs, loopvar, bounds, protect) && continue
         if arr isa Symbol && (collide ? cgen_array_accumulate_only(body, arr) : cgen_array_ok_idiom(body, arr))
@@ -12443,7 +12476,7 @@ cgen_hoist_max_sites() = 16
 # `__stade_wa_add!(A, idx, val)` or `<macro> A[idx] += val` for a single-index ref of a named array, as cgen_atomic_add and jgen_device_assign emit
 function cgen_atomic_site(e)
     e isa Expr || return nothing
-    if e.head == :call && length(e.args) == 4 && e.args[1] === cgen_warp_add_name() && e.args[2] isa Symbol
+    if e.head == :call && length(e.args) == 4 && (e.args[1] === cgen_warp_add_name() || e.args[1] === cgen_warp_runs_name()) && e.args[2] isa Symbol
         return (arr = e.args[2], idx = e.args[3], val = e.args[4])
     end
     if e.head == :macrocall && length(e.args) == 3 && e.args[3] isa Expr && e.args[3].head == :(+=)
@@ -12829,8 +12862,10 @@ end
 # An atomic add whose address is the same for every lane of a warp (a weight-gradient accumulation, a boxed scalar reduction) serializes 32 lanes on one
 # address. The helper sums the 32 values with shuffles and lets lane 0 do one atomic. It stays correct for any address: it aggregates only when all 32
 # lanes are active and agree on the index, and issues the plain atomic otherwise. The summation order changes, so results differ from the plain atomic
-# in the last bits; stade_gpu(...; warp_atomics = false) restores the plain atomic exactly.
+# in the last bits; stade_gpu(...; warp_atomics = false) restores the plain atomic exactly, and warp_runs = false keeps the full-warp helper where the run helper would go.
 cgen_warp_add_name() = :__stade_wa_add!
+cgen_warp_runs_name() = :__stade_wa_runs!
+cgen_warp_runs_on(backend) = get(backend, :warp_runs, true) === true
 cgen_warp_atomics_on(backend) = get(backend, :warp_atomics, false) === true
 
 # `backend.atomic_macro arr[idx] += val`, or a call of the warp helper for a single-index ref of a named array on a backend that has it
@@ -12849,6 +12884,75 @@ end
 
 # Definitions the helper calls need, in file order. Shuffles move 32 bits at a time, so a Float64 or an index travels as two UInt32 halves. Lane ids
 # assume the one-dimensional blocks cgen_launch_expr emits. The lane is 1-based for shfl_sync.
+# The second helper sums over each RUN of adjacent lanes that add to one address and lets the last lane of the run do one atomic add. It is a segmented inclusive scan with
+# shfl_up (five steps, a run never reads across its first lane), so it is exact for any pattern of addresses, with a run of one lane costing one plain atomic. Like the first
+# helper it acts only when all 32 lanes are active, and that test is the same for every lane of the warp, so every shuffle and ballot below is reached by all 32 lanes;
+# otherwise, and when no run has two lanes, the plain atomic runs. Lane ids assume the one-dimensional blocks cgen_launch_expr emits.
+function cgen_warp_runs_helper_exprs()
+    src = """
+    @inline function __stade_wa_up(m::UInt32, u::UInt64, k::Int32)
+        lo = shfl_up_sync(m, UInt32(u & 0x00000000ffffffff), k)
+        hi = shfl_up_sync(m, UInt32(u >> 32), k)
+        return (UInt64(hi) << 32) | UInt64(lo)
+    end
+    @inline function __stade_wa_runs!(arr, idx::Integer, val::Float64)
+        m = active_mask()
+        if m == 0xffffffff
+            i = Int64(idx)
+            lane = UInt32((threadIdx().x - 1) & 31)
+            prev = reinterpret(Int64, __stade_wa_up(m, reinterpret(UInt64, i), Int32(1)))
+            hb = vote_ballot_sync(m, lane == 0x00000000 || i != prev)
+            if hb != 0xffffffff
+                start = 31 - leading_zeros(hb & (0xffffffff >> (31 - lane)))
+                v = val
+                for d in (Int32(1), Int32(2), Int32(4), Int32(8), Int32(16))
+                    n = reinterpret(Float64, __stade_wa_up(m, reinterpret(UInt64, v), d))
+                    if Int32(lane) - d >= Int32(start)
+                        v += n
+                    end
+                end
+                if lane == 0x0000001f || ((hb >> (lane + 0x00000001)) & 0x00000001) != 0x00000000
+                    CUDA.@atomic arr[idx] += v
+                end
+                return nothing
+            end
+        end
+        CUDA.@atomic arr[idx] += val
+        return nothing
+    end
+    @inline function __stade_wa_runs!(arr, idx::Integer, val::Float32)
+        m = active_mask()
+        if m == 0xffffffff
+            i = Int64(idx)
+            lane = UInt32((threadIdx().x - 1) & 31)
+            prev = reinterpret(Int64, __stade_wa_up(m, reinterpret(UInt64, i), Int32(1)))
+            hb = vote_ballot_sync(m, lane == 0x00000000 || i != prev)
+            if hb != 0xffffffff
+                start = 31 - leading_zeros(hb & (0xffffffff >> (31 - lane)))
+                v = val
+                for d in (Int32(1), Int32(2), Int32(4), Int32(8), Int32(16))
+                    n = shfl_up_sync(m, v, d)
+                    if Int32(lane) - d >= Int32(start)
+                        v += n
+                    end
+                end
+                if lane == 0x0000001f || ((hb >> (lane + 0x00000001)) & 0x00000001) != 0x00000000
+                    CUDA.@atomic arr[idx] += v
+                end
+                return nothing
+            end
+        end
+        CUDA.@atomic arr[idx] += val
+        return nothing
+    end
+    @inline function __stade_wa_runs!(arr, idx, val)
+        CUDA.@atomic arr[idx] += val
+        return nothing
+    end
+    """
+    return Expr[cgen_strip_macro_lines(Base.remove_linenums!(a)) for a in Meta.parseall(src).args if a isa Expr]
+end
+
 function cgen_warp_helper_exprs(; jacc::Bool = false)
     src = """
     @inline function __stade_wa_xor(m::UInt32, u::UInt64, k::Int32)
@@ -12921,6 +13025,154 @@ function cgen_strip_macro_lines(expr)
     args = Any[cgen_strip_macro_lines(a) for a in expr.args]
     expr.head == :macrocall && length(args) >= 2 && args[2] isa LineNumberNode && (args[2] = nothing)
     return Expr(expr.head, args...)
+end
+
+# ---- warp helper gate (CUDA) ----
+# The helper pays only where the 32 lanes can agree on the index. An index that differs in adjacent lanes (class :D) never does: the mask test, two shuffles and a vote are pure
+# cost and the plain atomic runs anyway, so the gate turns those calls back into plain atomics and the result is bit-identical. It runs on the finished kernels, after every pass that
+# makes one (private, coarsened, split, serial, glue twins carry calls too). The analysis is the one of jgen_warp_classes with the CUDA thread variable `__tid` as the :D seed
+# (a pair to keep equal, test/validate_warp_atomics.jl compares them). Classes of a scalar: :U the same in every lane, :S constant on runs of lanes, :D different in adjacent lanes,
+# :X anything else. Only :D is dropped; a wrong class costs speed, never correctness, because the helper is exact for any index. A launch-index intrinsic other than `__tid` is :U when
+# every lane of a warp reads it alike (the block and grid fields, threadIdx().y and .z: the rows of a 2-D block), and :X otherwise (threadIdx().x, a block-strided loop), so those keep the helper.
+cgen_warp_thread_syms() = (:threadIdx, :blockIdx, :blockDim, :gridDim, :workitemIdx, :workgroupIdx, :workgroupDim, :thread_position_in_grid)
+
+# what a warp reads alike: the block and grid coordinates and sizes, and the y and z coordinates of the thread (a launch has blockDim.x equal to a multiple of 32, so the lanes of a warp
+# share y and z). threadIdx().x is the lane. A misjudged field costs speed only, because the helper votes at run time that the lanes agree.
+cgen_warp_thread_uniform_field(root::Symbol, fld) =
+    root in (:blockIdx, :blockDim, :gridDim, :workgroupIdx, :workgroupDim) || (root in (:threadIdx, :workitemIdx) && fld in (:y, :z))
+
+# `threadIdx().y` and the like: :U for a field every lane reads alike, :X for the others, nothing for any other expression
+function cgen_warp_thread_leaf(e)
+    e isa Expr && e.head === :. && length(e.args) == 2 || return nothing
+    c = e.args[1]
+    (c isa Expr && c.head === :call && length(c.args) == 1 && c.args[1] in cgen_warp_thread_syms()) || return nothing
+    f = e.args[2]
+    f isa QuoteNode && (f = f.value)
+    return cgen_warp_thread_uniform_field(c.args[1], f) ? :U : :X
+end
+
+# true when a launch intrinsic occurs outside a field that every lane reads alike
+function cgen_warp_mentions_thread(e)
+    e isa Symbol && return e in cgen_warp_thread_syms()
+    e isa Expr || return false
+    cgen_warp_thread_leaf(e) === :U && return false
+    return any(cgen_warp_mentions_thread, e.args)
+end
+
+function cgen_warp_class(e, cls::Dict{Symbol,Symbol})
+    e isa Number && return :U
+    e isa Symbol && return get(cls, e, :U)
+    e isa Expr || return :U
+    cgen_warp_thread_leaf(e) === :U && return :U
+    cgen_warp_mentions_thread(e) && return :X
+    if e.head === :ref
+        c = cgen_warp_join([cgen_warp_class(a, cls) for a in e.args[2:end]])
+        return c === :U ? :U : (c === :S ? :S : :X)
+    end
+    if e.head === :call && !isempty(e.args)
+        f = e.args[1]
+        args = Any[cgen_warp_class(a, cls) for a in e.args[2:end]]
+        all(==(:U), args) && return :U
+        if f === :+ || (f === :- && length(args) == 2)
+            acc = args[1]
+            for y in args[2:end]
+                acc = cgen_warp_add_class(acc, y)
+            end
+            return acc
+        elseif f === :- && length(args) == 1
+            return args[1]
+        elseif f === :*
+            acc = args[1]
+            for y in args[2:end]
+                acc = cgen_warp_mul_class(acc, y)
+            end
+            return acc
+        elseif f === :div && length(args) == 2 && args[2] === :U
+            return args[1] === :X ? :X : :S
+        elseif f === :mod && length(args) == 2 && args[2] === :U
+            return args[1]
+        end
+        return :X
+    end
+    return cgen_warp_join([cgen_warp_class(a, cls) for a in e.args])
+end
+
+function cgen_warp_add_class(x::Symbol, y::Symbol)
+    (x === :X || y === :X) && return :X
+    (x === :D && y === :D) && return :X
+    (x === :D || y === :D) && return :D
+    return (x === :S || y === :S) ? :S : :U
+end
+
+function cgen_warp_mul_class(x::Symbol, y::Symbol)
+    (x === :X || y === :X) && return :X
+    x === :U && return y
+    y === :U && return x
+    return (x === :D || y === :D) ? :X : :S
+end
+
+function cgen_warp_join(cs)
+    isempty(cs) && return :U
+    all(==(first(cs)), cs) && return first(cs)
+    return :X
+end
+
+# class of every scalar of a kernel function, to a fixed point; `seed` is the thread variable(s) and is never reassigned by a rule
+function cgen_warp_classes(k::Expr; seed::Vector{Symbol} = [:__tid])
+    cls = Dict{Symbol,Symbol}(s => :D for s in seed)
+    seen = Dict{Symbol,Vector{Symbol}}()
+    changed = true
+    rounds = 0
+    while changed && rounds < 20
+        changed = false; rounds += 1
+        empty!(seen)
+        function walk(e)
+            e isa Expr || return
+            if e.head === :(=) && length(e.args) == 2 && e.args[1] isa Symbol && !(e.args[1] in seed)
+                push!(get!(seen, e.args[1], Symbol[]), cgen_warp_class(e.args[2], cls))
+            elseif e.head === :for && length(e.args) == 2 && e.args[1] isa Expr && e.args[1].head === :(=) && e.args[1].args[1] isa Symbol
+                r = e.args[1].args[2]
+                rc = (r isa Expr && r.head === :call && r.args[1] === :(:)) ? [cgen_warp_class(a, cls) for a in r.args[2:end]] : [cgen_warp_class(r, cls)]
+                push!(get!(seen, e.args[1].args[1], Symbol[]), all(==(:U), rc) ? :U : :X)
+            end
+            foreach(walk, e.args)
+        end
+        walk(k)
+        for (v, cs) in seen
+            c = cgen_warp_join(cs)
+            if get(cls, v, :U) != c
+                cls[v] = c; changed = true
+            end
+        end
+    end
+    return cls
+end
+
+# a call `__stade_wa_add!(A, i, v)` is sorted by the class of its index: :D (never equal in adjacent lanes) becomes `backend.atomic_macro A[i] += v` again, :U (equal in every lane)
+# keeps the full-warp helper, and :S or :X (equal in runs of lanes, or unknown) goes to the run-summing helper `__stade_wa_runs!`, unless backend.warp_runs is false
+function cgen_warp_gate_rewrite(e, cls::Dict{Symbol,Symbol}, backend)
+    e isa Expr || return e
+    args = Any[cgen_warp_gate_rewrite(a, cls, backend) for a in e.args]
+    if e.head === :call && length(e.args) == 4 && e.args[1] === cgen_warp_add_name()
+        c = cgen_warp_class(e.args[3], cls)
+        c === :D && return Expr(:macrocall, backend.atomic_macro, nothing, Expr(:(+=), Expr(:ref, args[2], args[3]), args[4]))
+        c !== :U && cgen_warp_runs_on(backend) && return Expr(:call, cgen_warp_runs_name(), args[2], args[3], args[4])
+    end
+    return Expr(e.head, args...)
+end
+
+function cgen_warp_gate(k, backend)
+    (k isa Expr && k.head === :function && cgen_expr_calls(k, cgen_warp_add_name())) || return k
+    return cgen_warp_gate_rewrite(k, cgen_warp_classes(k), backend)
+end
+
+# each definition group is present exactly when a kernel calls it
+function cgen_warp_helpers_prune(helpers::Vector{Expr}, kernels::Vector{Expr})
+    warp = cgen_warp_helper_exprs()
+    runs = cgen_warp_runs_helper_exprs()
+    rest = Expr[h for h in helpers if !any(w -> w == h, warp) && !any(w -> w == h, runs)]
+    return vcat(any(k -> cgen_expr_calls(k, cgen_warp_add_name()), kernels) ? warp : Expr[],
+                any(k -> cgen_expr_calls(k, cgen_warp_runs_name()), kernels) ? runs : Expr[], rest)
 end
 
 # A write races across threads unless the enclosing device loop's thread-mapped variable occurs in the write's index, or through a chain of let-
@@ -15113,7 +15365,8 @@ end
 cgen_contraction_narrow_limit(bn::Int) = bn
 cgen_contraction_name(name::Symbol) = (s = string(name); endswith(s, "!") ? Symbol(s[1:end-1], "_t!") : Symbol(s, "_t"))
 cgen_contr_tm() = 64
-cgen_contr_tk() = 16
+# the inner tile (STADE_TILE_TK = 8, 16 or 32 is an experiment switch for the tile benchmarks, the default is 16)
+cgen_contr_tk() = (tk = parse(Int, get(ENV, "STADE_TILE_TK", "16")); tk in (8, 16, 32) || error("STADE_TILE_TK must be 8, 16 or 32"); tk)
 # the load of a tile along the contiguous index of each operand, and a padded right tile (STADE_TILE_LAYOUT=0 restores the earlier text)
 cgen_contraction_layout() = get(ENV, "STADE_TILE_LAYOUT", "1") != "0"
 cgen_contraction_min() = 256
@@ -15166,7 +15419,112 @@ function cgen_contraction_tiles(d, cmin::Int; area::Int = 4096)
     return cld(base * cmin, 256)
 end
 
-function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = cgen_contr_tm(), sk::Bool = false, gate::Bool = true, bm::Int = cgen_contr_tm(), fill::Int = 0)
+# ---- the table-driven gather of a convolution twin ----------------------------------------------------------------------------------------------------
+# On by default from v0.7.0 (stade_gpu keyword `conv_gather`; the variable STADE_CONV_GATHER=0 and the keyword `conv_gather = false` give the code of v0.6.65). The twin of a convolution decodes the flat index k of the inner sum (channel,
+# window row, window column) for every element it loads, and clamps the window position again for every channel. With the gather on, two things change, for each operand
+# whose index has the shape below, and the twin keeps the plain text for the others:
+#   - the weight index (A), a sum of the decode atoms with the strides of the nest as coefficients, becomes `rest + (k - 1)` plus a constant: the weights are stored in the order of k
+#   - the input index (B) is `C * channel + R`, with C free of everything but the parameters. R depends on k only through the window offset (k mod the window size) and on the pixel. Each
+#     block computes R + C once, for every window offset and every column of its tile, into shared memory (as Float64: the shared array has one type). A load then reads
+#     `C * div(k - 1, T) + table[mod(k - 1, T) * TN + column]`.
+# Measured on layers 7 and 9 of unet2 (V100): 1.36 to 1.55 times faster than the twin without it (results/plan_2026-11-28/CONVV1.md).
+cgen_conv_gather() = get(ENV, "STADE_CONV_GATHER", "1") != "0"
+
+# `e` with each exact occurrence of an atom replaced by its symbol
+function cgen_gather_atoms(e, atoms, syms)
+    for (i, a) in enumerate(atoms)
+        e == a && return syms[i]
+    end
+    return e isa Expr ? Expr(e.head, Any[cgen_gather_atoms(x, atoms, syms) for x in e.args]...) : e
+end
+
+# `e` as `sum(coef[j] * targets[j]) + rest`, or nothing: sums, differences and products with a factor that mentions no target. Returns (coefs, rest).
+function cgen_gather_affine(e, targets::Vector{Symbol})
+    n = length(targets)
+    mentions(x) = !isempty(intersect(cgen_split_vars(x), Set(targets)))
+    gadd(a, b) = a isa Integer && a == 0 ? b : b isa Integer && b == 0 ? a : (a isa Integer && b isa Integer) ? a + b : Expr(:call, :+, a, b)
+    gsub(a, b) = b isa Integer && b == 0 ? a : (a isa Integer && b isa Integer) ? a - b : Expr(:call, :-, a, b)
+    gmul(a, b) = (a isa Integer && a == 0) || (b isa Integer && b == 0) ? 0 : a isa Integer && a == 1 ? b : b isa Integer && b == 1 ? a : (a isa Integer && b isa Integer) ? a * b : Expr(:call, :*, a, b)
+    function aff(e)
+        if e isa Symbol && e in targets
+            return (Any[j == findfirst(==(e), targets) ? 1 : 0 for j in 1:n], 0)
+        end
+        mentions(e) || return (Any[0 for _ in 1:n], e)
+        (e isa Expr && e.head === :call) || return nothing
+        f = e.args[1]; args = e.args[2:end]
+        if f === :+ && length(args) >= 2
+            acc = aff(args[1]); acc === nothing && return nothing
+            for a in args[2:end]
+                r = aff(a); r === nothing && return nothing
+                acc = (Any[gadd(x, y) for (x, y) in zip(acc[1], r[1])], gadd(acc[2], r[2]))
+            end
+            return acc
+        elseif f === :- && length(args) == 2
+            ra = aff(args[1]); rb = aff(args[2])
+            (ra === nothing || rb === nothing) && return nothing
+            return (Any[gsub(x, y) for (x, y) in zip(ra[1], rb[1])], gsub(ra[2], rb[2]))
+        elseif f === :* && length(args) == 2
+            ma = mentions(args[1]); mb = mentions(args[2])
+            ma && mb && return nothing
+            r = aff(ma ? args[1] : args[2]); r === nothing && return nothing
+            o = ma ? args[2] : args[1]
+            return (Any[gmul(x, o) for x in r[1]], gmul(r[2], o))
+        end
+        return nothing
+    end
+    return aff(e)
+end
+
+# The plan of the gather for the descriptor `d` of a convolution twin: (a = new indices of the A operand per segment or nothing, b = the table plan of the B operand per segment
+# or nothing), or nothing when the descriptor has no nest information or no variable derived from the column.
+function cgen_gather_prepare(d)
+    nests = get(d, :cnest, nothing)
+    (nests === nothing || isempty(nests) || isempty(get(d, :colpre, Any[]))) && return nothing
+    kv = d.kvar
+    asegs = hasproperty(d.A, :segs) ? Any[d.A.segs...] : Any[d.A]
+    bsegs = hasproperty(d.B, :segs) ? Any[d.B.segs...] : Any[d.B]
+    (length(asegs) == length(nests) && length(bsegs) == length(nests)) || return nothing
+    params = Set{Symbol}(d.fargs)
+    colnames = Set{Symbol}(st.args[1] for st in d.colpre)
+    kminus = Expr(:call, :-, kv, 1)
+    aidx = Any[]; bplan = Any[]
+    aok = true; bok = true
+    for (s, ns) in enumerate(nests)
+        n = length(ns)
+        (n >= 2 && !any(l -> l.rev, ns)) || return nothing
+        T = 1
+        for l in ns[2:end]
+            l.hi isa Integer || return nothing
+            T *= l.hi
+        end
+        (ns[1].stride isa Integer && ns[1].stride == T) || return nothing
+        atoms = Any[l.atom for l in ns]
+        syms = Symbol[Symbol("__ct_g", j) for j in 1:n]
+        # A: coefficients equal to the strides, so the sum is k - 1 plus the sum of the strides
+        ea = cgen_gather_atoms(asegs[s].idx, atoms, syms)
+        aa = kv in cgen_split_vars(ea) ? nothing : cgen_gather_affine(ea, syms)
+        if aa !== nothing && all(j -> aa[1][j] isa Integer && ns[j].stride isa Integer && aa[1][j] == ns[j].stride, 1:n)
+            ssum = sum(Int(l.stride) for l in ns)
+            push!(aidx, Expr(:call, :+, ssum == 0 ? aa[2] : Expr(:call, :+, aa[2], ssum), kminus))
+        else
+            aok = false
+        end
+        # B: C * channel + R, R through the window offsets only
+        eb = cgen_gather_atoms(bsegs[s].idx, atoms, syms)
+        ab = kv in cgen_split_vars(eb) ? nothing : cgen_gather_affine(eb, syms[1:1])
+        if ab !== nothing && issubset(cgen_split_vars(ab[1][1]), params) && issubset(cgen_split_vars(ab[2]), union(params, colnames, Set([d.colvar]), Set(syms[2:end])))
+            C = ab[1][1]
+            val = C isa Integer && C == 0 ? ab[2] : Expr(:call, :+, ab[2], C)
+            push!(bplan, (T = T, C = C, val = val, taps = Any[(sym = syms[j], stride = ns[j].stride, hi = ns[j].hi) for j in 2:n]))
+        else
+            bok = false
+        end
+    end
+    return (a = aok ? aidx : nothing, b = bok ? bplan : nothing)
+end
+
+function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = cgen_contr_tm(), sk::Bool = false, gate::Bool = true, bm::Int = cgen_contr_tm(), fill::Int = 0, gather::Bool = false)
+    d0 = d
     TM = bm; TK = cgen_contr_tk(); RT = TM ÷ 16
     # the tile is TM rows by TN columns: TN is 16, 32 or 64 (a narrow output wastes most of a 64-wide tile)
     TN = bn; RC = TN ÷ 16
@@ -15204,6 +15562,26 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
     nt = max(length(alist), length(blist))
     lay = cgen_contraction_layout()
     SA = TM + 1; SB = lay ? TN + 1 : TN; TS = SA * TK + SB * TK
+    # the gather of a convolution twin (see cgen_gather_prepare): the A index of every segment is rewritten here, the B tables are built in the body
+    gp = gather && get(d, :convk, false) ? cgen_gather_prepare(d) : nothing
+    gb = gp === nothing ? nothing : gp.b
+    gtab = gb === nothing ? 0 : sum(tp.T for tp in gb) * TN
+    # the tables must fit with the tiles in the 48 KB of static shared memory
+    (gb !== nothing && 8 * (nt * TS + gtab) > 49152) && (gb = nothing; gtab = 0)
+    if gp !== nothing && gp.a !== nothing
+        if hasproperty(d.A, :segs)
+            d = merge(d, (A = merge(d.A, (idx = gp.a[1], segs = Any[merge(sg, (idx = gp.a[i],)) for (i, sg) in enumerate(d.A.segs)])),))
+            alist = Any[d.A]
+        else
+            d = merge(d, (A = merge(d.A, (idx = gp.a[1],)),))
+            alist = Any[d.A]
+        end
+    end
+    gkm1 = Expr(:call, :-, d.kvar, 1)
+    goff(s) = nt * TS + (s == 1 ? 0 : sum(gb[i].T for i in 1:s-1) * TN)
+    # one element of the B operand: the channel part and the entry of the table of the window offset and the column
+    gbidx(s) = (tp = gb[s]; rd = Expr(:call, :unsafe_trunc, :Int64, Expr(:ref, sh, cadd(cadd(goff(s), cadd(cmul(call(:mod, gkm1, tp.T), TN), :__ct_cc)), 1)));
+                tp.C isa Integer && tp.C == 0 ? rd : cadd(tp.C isa Integer && tp.C == 1 ? call(:div, gkm1, tp.T) : cmul(tp.C, call(:div, gkm1, tp.T)), rd))
     # the thread order of a tile load: along k when the operand has unit stride in k, else along its row (left) or its column (right), so that a warp reads adjacent addresses
     cpv = get(d, :colpre, nothing)
     plain(opd) = !hasproperty(opd, :segs) && hasproperty(opd, :idx)
@@ -15214,12 +15592,23 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
     mapB(opd, q) = b_kfast(opd) ? Any[asg(:__ct_e, cadd(:__ct_tl, 256 * q)), asg(:__ct_cc, call(:div, :__ct_e, TK)), asg(:__ct_kk, call(:mod, :__ct_e, TK))] :
                                   Any[asg(:__ct_e, cadd(:__ct_tl, 256 * q)), asg(:__ct_kk, call(:div, :__ct_e, TN)), asg(:__ct_cc, call(:mod, :__ct_e, TN))]
     offq(e, q0) = q0 == 0 ? e : cadd(q0 * TS, e)
-    push!(body, asg(sh, call(:CuDynamicSharedArray, :Float64, nt * TS)))
+    push!(body, asg(sh, call(:CuDynamicSharedArray, :Float64, nt * TS + gtab)))
     push!(body, asg(:__ct_tl, cadd(cmul(:__ct_ty, 16), :__ct_tx)))
     for sym in d.decls
         push!(body, asg(sym, 0))
     end
     bv === nothing || push!(body, asg(bv, cadd(:__ct_bz, 1)))
+    # the gather tables: entry (window offset t, column c) of segment s is R + C for the column c0 + c and the window offset t; each thread fills the entries q = tl, tl + 256, ...
+    if gb !== nothing
+        for (si, tp) in enumerate(gb)
+            q = :__ct_gq
+            tapst = Any[asg(l.sym, cadd(call(:mod, l.stride == 1 ? :__ct_gt : call(:div, :__ct_gt, l.stride), l.hi), 1)) for l in tp.taps]
+            inner = Any[asg(d.colvar, cadd(:__ct_gc, d.colbase)), d.colpre..., tapst..., asg(Expr(:ref, sh, cadd(cadd(goff(si), q), 1)), call(:Float64, tp.val))]
+            lbody = Any[asg(:__ct_gt, call(:div, q, TN)), asg(:__ct_gc, cadd(:__ct_c0, call(:-, q, cmul(:__ct_gt, TN)))), Expr(:if, call(:<, :__ct_gc, :__ct_N), Expr(:block, inner...))]
+            push!(body, Expr(:for, asg(q, call(:(:), :__ct_tl, 256, tp.T * TN - 1)), Expr(:block, lbody...)))
+        end
+        push!(body, call(:sync_threads))
+    end
     # the variables derived from the column: each thread loads one column of the right tiles (256 is a multiple of TN), so they are computed once
     cp = get(d, :colpre, nothing)
     if cp !== nothing && !isempty(cp)
@@ -15233,12 +15622,12 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
     zfill = asg(:__ct_v, 0.0)
     loadA = Any[]; loadB = Any[]
     # the statements that read one element of a tile into __ct_v (0 outside the matrix): an operand with `segs` reads the array of the segment that holds k
-    function segload(opd, inside, k0 = :__ct_k0, dst = :__ct_v)
+    function segload(opd, inside, k0 = :__ct_k0, dst = :__ct_v; tabs::Bool = false)
         kg = cadd(k0, :__ct_kk)
         guard = Expr(:&&, inside, call(:<, kg, :__ct_K))
         zf = asg(dst, 0.0)
         if !hasproperty(opd, :segs)
-            return Any[asg(d.kvar, cadd(cadd(d.kbase, k0), :__ct_kk)), zf, Expr(:if, guard, Expr(:block, asg(dst, Expr(:ref, opd.arr, opd.idx))))]
+            return Any[asg(d.kvar, cadd(cadd(d.kbase, k0), :__ct_kk)), zf, Expr(:if, guard, Expr(:block, asg(dst, Expr(:ref, opd.arr, tabs ? gbidx(1) : opd.idx))))]
         end
         ends = Any[]; tot = 0
         for sg in opd.segs
@@ -15249,7 +15638,7 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
         chain = nothing
         for i in length(opd.segs):-1:1
             sg = opd.segs[i]
-            blk = Expr(:block, asg(d.kvar, cadd(d.kbase, starts[i] === 0 ? kg : call(:-, kg, starts[i]))), asg(dst, Expr(:ref, sg.arr, sg.idx)))
+            blk = Expr(:block, asg(d.kvar, cadd(d.kbase, starts[i] === 0 ? kg : call(:-, kg, starts[i]))), asg(dst, Expr(:ref, sg.arr, tabs ? gbidx(i) : sg.idx)))
             chain = chain === nothing ? blk : Expr(:if, call(:<, kg, ends[i]), blk, chain)
         end
         return Any[zf, Expr(:if, guard, Expr(:block, chain))]
@@ -15268,7 +15657,7 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
         for q in 0:(TN * TK ÷ 256) - 1
             append!(loadB, mapB(opd, q))
             push!(loadB, asg(d.colvar, cadd(cadd(:__ct_c0, :__ct_cc), d.colbase)))
-            append!(loadB, segload(opd, call(:<, cadd(:__ct_c0, :__ct_cc), :__ct_N)))
+            append!(loadB, segload(opd, call(:<, cadd(:__ct_c0, :__ct_cc), :__ct_N); tabs = gb !== nothing))
             push!(loadB, asg(Expr(:ref, sh, offq(cadd(cadd(cadd(SA * TK, cmul(:__ct_kk, SB)), :__ct_cc), 1), q0)), :__ct_v))
         end
     end
@@ -15293,7 +15682,7 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
                 r = Symbol("__ct_pb", q0, "_", q)
                 append!(ldB, mapB(opd, q))
                 push!(ldB, asg(d.colvar, cadd(cadd(:__ct_c0, :__ct_cc), d.colbase)))
-                append!(ldB, segload(opd, call(:<, cadd(:__ct_c0, :__ct_cc), :__ct_N), :__ct_kn, r))
+                append!(ldB, segload(opd, call(:<, cadd(:__ct_c0, :__ct_cc), :__ct_N), :__ct_kn, r; tabs = gb !== nothing))
                 append!(stB, mapB(opd, q))
                 push!(stB, asg(Expr(:ref, sh, offq(cadd(cadd(cadd(SA * TK, cmul(:__ct_kk, SB)), :__ct_cc), 1), q0)), r))
             end
@@ -15342,9 +15731,9 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
         get(d, :accs, nothing) === nothing || (cond = Expr(:&&, cond, call(:>=, d.Nh, min(cmin, 64))))
         # `fill` (JACC, which has no narrow tiles): a product whose shorter side is below `fill` stays plain, a 64 x 64 tile would be mostly empty
         fill > 16 && (cond = Expr(:&&, cond, call(:>=, call(:min, d.Mh, d.Nh), min(cmin, fill))))
-        want = call(:>=, tiles, cgen_contraction_tiles(d, cmin; area = TM * TN))
+        want = call(:>=, tiles, cgen_contraction_tiles(d0, cmin; area = TM * TN))
         # a kernel that runs with the group without wanting the tiles needs a quarter of that count: with fewer tiles a long inner sum (the weight gradient over many rows) runs on a few blocks and is several times slower
-        okt = call(:>=, tiles, cld(cgen_contraction_tiles(d, cmin; area = TM * TN), 4))
+        okt = call(:>=, tiles, cld(cgen_contraction_tiles(d0, cmin; area = TM * TN), 4))
     else
         want = nothing; okt = nothing
         # a product batched over heads has short sides: the rows must reach `cmin`, the columns and the inner length only one step of the tile
@@ -15358,7 +15747,7 @@ function cgen_contraction_emit(d; cmin::Int = cgen_contraction_min(), bn::Int = 
     want === nothing || (cond = Expr(:&&, cond, want))
     bx = call(Expr(:., :Base, QuoteNode(:cld)), d.Nh, TN)
     by = call(Expr(:., :Base, QuoteNode(:cld)), d.Mh, TM)
-    return (kdef = kd, name = d.name, nh = d.Nh, mh = d.Mh, cond = cond, can = can, want = want, okt = okt, bx = bx, by = by, bz = bv === nothing ? (splitk ? cgen_contraction_splits(d.Mh, d.Nh, d.Kh, TN) : nothing) : d.Bh, shmem = 8 * nt * TS)
+    return (kdef = kd, name = d.name, nh = d.Nh, mh = d.Mh, cond = cond, can = can, want = want, okt = okt, bx = bx, by = by, bz = bv === nothing ? (splitk ? cgen_contraction_splits(d.Mh, d.Nh, d.Kh, TN) : nothing) : d.Bh, shmem = 8 * (nt * TS + gtab))
 end
 
 # The decode of the flat index in a kernel with one thread per element. `X` is `idx - 1` or a variable that holds it. The column is `mod(X, N) + 1`. Without a batch the
@@ -15461,7 +15850,7 @@ end
 # The contraction twin of a plain kernel whose inner loop sums a product, as a description for cgen_contraction_emit, or nothing
 # A nest of loops `for v = 1:T`, each holding only the next loop and the innermost only scalar statements, as one loop over the product of the trip counts. The original
 # variables are decoded from the flat one at the top of the body (the outermost varies slowest). Returns the loop or nothing.
-function cgen_contraction_flatten(lpst; ok = cgen_split_is_scalar)
+function cgen_contraction_flatten(lpst; ok = cgen_split_is_scalar, decs = nothing)
     loops = Any[]; cur = lpst; body = nothing
     while true
         (cur isa Expr && cur.head === :for && length(cur.args) == 2 && cur.args[1] isa Expr && cur.args[1].head === :(=) && cur.args[1].args[1] isa Symbol &&
@@ -15497,6 +15886,8 @@ function cgen_contraction_flatten(lpst; ok = cgen_split_is_scalar)
         q = stride == 1 ? Expr(:call, :-, f, 1) : Expr(:call, :div, Expr(:call, :-, f, 1), stride)
         j > 1 && (q = Expr(:call, :mod, q, loops[j].hi))
         push!(dec, Expr(:(=), loops[j].var, loops[j].rev ? Expr(:call, :-, loops[j].hi, q) : Expr(:call, :+, q, 1)))
+        # the decode of loop j, for the table-driven gather of the convolution twin (conv_gather)
+        decs === nothing || push!(decs, (hi = loops[j].hi, stride = stride, rev = loops[j].rev, atom = loops[j].rev ? Expr(:call, :-, loops[j].hi, q) : Expr(:call, :+, q, 1)))
     end
     total = 1
     for l in loops
@@ -15562,7 +15953,7 @@ cgen_contraction_gridtiles() = true
 cgen_contraction_convtiles() = 0
 
 # Whether the tiled kernels read the next tile into registers while they multiply the current one
-cgen_contraction_prefetch() = true
+cgen_contraction_prefetch() = get(ENV, "STADE_TILE_PREFETCH", "1") != "0"   # STADE_TILE_PREFETCH=0 is an experiment switch
 
 function cgen_contraction_kernel_(kdef; cmin::Int = cgen_contraction_min(), conv::Bool = false)
     parts = cgen_kernel_parts(kdef)
@@ -15577,12 +15968,13 @@ function cgen_contraction_kernel_(kdef; cmin::Int = cgen_contraction_min(), conv
     li = findfirst(x -> x isa Expr && x.head === :for, rest)
     li === nothing && return nothing
     # a convolution is a nest of loops, or two nests that add into the same sum (the two segments of the input channels of a skip connection: the upsampled tensor and the skipped one)
-    xn = Any[]
+    xn = Any[]; nestinfo = Any[]
     if conv
         lj = li; nests = Any[]
         while lj <= length(rest) && rest[lj] isa Expr && rest[lj].head === :for
-            fl = cgen_contraction_flatten(rest[lj]); fl === nothing && return nothing
-            push!(nests, fl); lj += 1
+            ds = Any[]
+            fl = cgen_contraction_flatten(rest[lj]; decs = ds); fl === nothing && return nothing
+            push!(nests, fl); push!(nestinfo, ds); lj += 1
         end
         length(nests) <= 2 || return nothing
         rest = Any[rest[1:li-1]..., nests..., rest[lj:end]...]
@@ -15759,7 +16151,7 @@ function cgen_contraction_kernel_(kdef; cmin::Int = cgen_contraction_min(), conv
     end
     return merge((name = cgen_contraction_name(parts.sig.args[1]), fargs = fargs,
             prelude = Any[Expr(:(=), :__ct_N, N), Expr(:(=), :__ct_M, hv === nothing ? Expr(:call, :div, n_iter, :__ct_N) : M), Expr(:(=), :__ct_K, K), Expr(:(=), :__ct_lo, lp.lo)],
-            rowvar = tv, colvar = ov, kvar = cv, rowbase = 1, colbase = 1, kbase = :__ct_lo, decls = hv === nothing ? (ov, tv, cv, colnames...) : (ov, tv, cv, hv), colpre = colpre, convk = conv, A = fa, B = fb, epilogue = epilogue,
+            rowvar = tv, colvar = ov, kvar = cv, rowbase = 1, colbase = 1, kbase = :__ct_lo, decls = hv === nothing ? (ov, tv, cv, colnames...) : (ov, tv, cv, hv), colpre = colpre, convk = conv, cnest = nestinfo, A = fa, B = fb, epilogue = epilogue,
             Mh = Mh, Nh = N, Kh = K, batchvar = hv, Bh = Bh,
             extra = Expr(:call, :(==), Expr(:call, :mod, n_iter, hv === nothing ? N : Expr(:call, :*, N, M)), 0)), multi)
 end
@@ -16157,9 +16549,11 @@ function cgen_cublas_plan(d, minwork::Int)
 end
 
 # The plan of a forward product whose sums go to a zero scratch array `scratch` at (t - 1) * N + o (descriptor `d` of cgen_contraction_kernel): the gemm adds the products into it.
-function cgen_cublas_forward_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0)
-    (get(d, :accs, nothing) === nothing && get(d, :terms, nothing) === nothing && get(d, :batchvar, nothing) === nothing && !get(d, :headcol, false) && !get(d, :convk, false)) || return nothing
+function cgen_cublas_forward_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0, batched::Bool = cgen_cublas_batched())
+    (get(d, :accs, nothing) === nothing && get(d, :terms, nothing) === nothing && !get(d, :convk, false)) || return nothing
     isempty(get(d, :colpre, Any[])) || return nothing
+    get(d, :batchvar, nothing) === nothing || return batched ? cgen_cublas_batched_plan(d, scratch, minwork; beta) : nothing
+    get(d, :headcol, false) && return nothing
     (hasproperty(d.A, :idx) && !hasproperty(d.A, :segs) && !hasproperty(d.B, :segs) && d.rowbase == 1 && d.colbase == 1) || return nothing
     u, cv, v = d.rowvar, d.colvar, d.kvar
     lo = nothing
@@ -16172,8 +16566,85 @@ function cgen_cublas_forward_plan(d, scratch::Symbol, minwork::Int; beta::Float6
     return cgen_cublas_core(d.A.arr, d.A.idx, d.B.arr, d.B.idx, scratch, cidx, u, cv, v, Dict{Symbol,Any}(u => 1, v => lo, cv => 1), d.Mh, d.Nh, d.Kh, d.extra, minwork; lenC = Expr(:call, :*, d.Mh, d.Nh), beta)
 end
 
+# Opt-in (stade_gpu keyword `cublas_batched`, default from the variable STADE_CUBLAS_BATCHED=1): a batched forward product (the heads of an attention) goes to one strided-batched cuBLAS call. The default stays the tiled kernel.
+cgen_cublas_batched() = get(ENV, "STADE_CUBLAS_BATCHED", "0") == "1"
+
+# One operand of a strided-batched gemm: the pointer of its first element, the leading dimension, the transpose flag and the conditions under which the matrices exist.
+# `sb` is the stride between two matrices and `nb` their number. The last element read is checked exactly, as the matrices of different heads interleave.
+function cgen_cublas_operand_batched(arr::Symbol, off, rows, cols, sr, sc, sb, nb; len = Expr(:call, :length, arr))
+    if sr == 1
+        ld = sc; srows = rows; scols = cols; tr = false
+    elseif sc == 1
+        ld = sr; srows = cols; scols = rows; tr = true
+    else
+        return nothing
+    end
+    last = Expr(:call, :-, Expr(:call, :+, Expr(:call, :+, off, Expr(:call, :*, sb, Expr(:call, :-, nb, 1))), Expr(:call, :*, ld, Expr(:call, :-, scols, 1)), srows), 1)
+    cond = Expr(:&&, Expr(:&&, Expr(:call, :>=, off, 1), Expr(:call, :<=, last, len)), Expr(:call, :>=, ld, srows))
+    return (ptr = Expr(:call, :pointer, arr, off), ld = ld, tr = tr, stride = sb, cond = cond)
+end
+
+# The plan of a batched forward product (the descriptor has a batch variable, for example the heads of an attention): one cublasDgemmStridedBatched call that writes the sums
+# into the zero or undefined scratch array `scratch` at the flat index of the output element. The call is raw, as the matrices of the heads are slices of a larger matrix
+# (leading dimension d3, stride dh) that a three-dimensional array cannot describe.
+function cgen_cublas_batched_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0)
+    (hasproperty(d.A, :idx) && !hasproperty(d.A, :segs) && !hasproperty(d.B, :segs) && d.rowbase == 1) || return nothing
+    headcol = get(d, :headcol, false)
+    (headcol || d.colbase == 1) || return nothing
+    u, cv, v, hv = d.rowvar, d.colvar, d.kvar, d.batchvar
+    lo = nothing; dd = nothing
+    for st in d.prelude
+        st.args[1] === :__ct_lo && (lo = st.args[2])
+        st.args[1] === :__ct_D && (dd = st.args[2])
+    end
+    lo === nothing && return nothing
+    d.kbase === :__ct_lo || return nothing
+    nb = d.Bh
+    (nb === nothing || d.Mh === nothing) && return nothing
+    # a head column product: the column variable runs over the whole width, so it stands for (h - 1) * dh + c of the head
+    subcv(e) = e === cv ? Expr(:call, :+, Expr(:call, :*, Expr(:call, :-, hv, 1), d.dhexpr), cv) : (e isa Expr ? Expr(e.head, Any[subcv(x) for x in e.args]...) : e)
+    idxA = headcol ? subcv(d.A.idx) : d.A.idx
+    idxB = headcol ? subcv(d.B.idx) : d.B.idx
+    at = Dict{Symbol,Any}(u => 1, v => lo, cv => 1, hv => 1)
+    if headcol
+        dd === nothing && return nothing
+        cidx = Expr(:call, :+, Expr(:call, :+, Expr(:call, :*, Expr(:call, :-, u, 1), dd), Expr(:call, :*, Expr(:call, :-, hv, 1), d.dhexpr)), cv)
+    else
+        cidx = Expr(:call, :+, Expr(:call, :*, Expr(:call, :+, Expr(:call, :*, Expr(:call, :-, hv, 1), d.Mh), Expr(:call, :-, u, 1)), d.Nh), cv)
+    end
+    fa = cgen_cublas_affine(idxA, Symbol[u, v, hv], at)
+    fb = cgen_cublas_affine(idxB, Symbol[v, cv, hv], at)
+    fc = cgen_cublas_affine(cidx, Symbol[u, cv, hv], at)
+    (fa === nothing || fb === nothing || fc === nothing) && return nothing
+    M, N, K = d.Mh, d.Nh, d.Kh
+    lenC = Expr(:call, :*, Expr(:call, :*, M, N), nb)
+    oa = cgen_cublas_operand_batched(d.A.arr, fa.off, M, K, fa.co[1], fa.co[2], fa.co[3], nb)
+    ob = cgen_cublas_operand_batched(d.B.arr, fb.off, K, N, fb.co[1], fb.co[2], fb.co[3], nb)
+    swap = fc.co[1] != 1
+    oc = swap ? cgen_cublas_operand_batched(scratch, fc.off, N, M, fc.co[2], fc.co[1], fc.co[3], nb; len = lenC) :
+                cgen_cublas_operand_batched(scratch, fc.off, M, N, fc.co[1], fc.co[2], fc.co[3], nb; len = lenC)
+    (oa === nothing || ob === nothing || oc === nothing) && return nothing
+    cb(x) = Expr(:., Expr(:., :CUDA, QuoteNode(:CUBLAS)), QuoteNode(x))
+    op(t) = cb(t ? :CUBLAS_OP_T : :CUBLAS_OP_N)
+    fn = cb(:cublasDgemmStridedBatched)
+    handle = Expr(:call, cb(:handle))
+    # the column-major product of the call: C(m x n) = op(A) op(B); with a row-major output the call computes the transpose, which swaps the operands
+    first, second = swap ? (ob, oa) : (oa, ob)
+    fl(t) = swap ? !t : t
+    m, n = swap ? (N, M) : (M, N)
+    call = Expr(:call, fn, handle, op(fl(first.tr)), op(fl(second.tr)), m, n, K, 1.0, first.ptr, first.ld, first.stride, second.ptr, second.ld, second.stride, beta, oc.ptr, oc.ld, oc.stride, nb)
+    work = Expr(:call, :*, Expr(:call, :*, Expr(:call, :*, Expr(:call, :Float64, M), Expr(:call, :Float64, N)), Expr(:call, :Float64, K)), Expr(:call, :Float64, nb))
+    cond = Expr(:&&, Expr(:&&, oa.cond, ob.cond), oc.cond)
+    cond = Expr(:&&, cond, Expr(:call, :>=, work, Float64(minwork)))
+    for x in (M, N, K, nb)
+        cond = Expr(:&&, Expr(:call, :>, x, 0), cond)
+    end
+    cond = Expr(:&&, cond, d.extra === nothing ? true : d.extra)
+    return (cond = cgen_cublas_simp(cond), call = cgen_cublas_simp(call))
+end
+
 # The stage of an adjoint kernel (built with the sum of the products alone)
-cgen_cublas_stage_plan(fst, minwork::Int) = (fst.pure && length(fst.scratch) == 1) ? cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork) : nothing
+cgen_cublas_stage_plan(fst, minwork::Int; batched::Bool = cgen_cublas_batched()) = (fst.pure && length(fst.scratch) == 1) ? cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched) : nothing
 
 # The plain kernel of a forward product with the loop replaced by `acc = acc + scratch[idx]`: the sum of the products comes from a gemm. One loop, one sum of one product.
 function cgen_cublas_forward(kdef, scratch::Symbol)
@@ -16200,10 +16671,46 @@ end
 # Frees a scratch array of a contraction twin at once. The free is ordered on the stream, so the queued kernels still read it.
 cgen_free_scratch(sc::Symbol) = Expr(:call, Expr(:., :CUDA, QuoteNode(:unsafe_free!)), sc)
 
+# The launches of a host function by kernel name: how many in all (nlaunch) and how many outside every loop, closure and try block (ntop).
+function cgen_launch_counts(host::Expr, launch_macro)
+    nlaunch = Dict{Symbol,Int}(); ntop = Dict{Symbol,Int}()
+    function scan(e, depth)
+        e isa Expr || return
+        if (e.head === :if || e.head === :macrocall) && cgen_split_pure_launch(e, launch_macro)
+            bs = Set{Symbol}(cgen_split_base_name(n) for n in cgen_split_launched!(e, launch_macro, Set{Symbol}()))
+            if length(bs) == 1
+                b = first(bs); nlaunch[b] = get(nlaunch, b, 0) + 1; depth == 0 && (ntop[b] = get(ntop, b, 0) + 1)
+                return
+            end
+        end
+        dn = e.head in (:for, :while, :function, :let, :try, :do, :->) ? depth + 1 : depth
+        for x in e.args; scan(x, dn); end
+    end
+    for x in host.args[2].args; scan(x, 0); end
+    return nlaunch, ntop
+end
+
+# A kernel launched exactly once in the host function, and outside every loop.
+cgen_launch_once(nlaunch, ntop, b::Symbol) = get(nlaunch, b, 0) == 1 && get(ntop, b, 0) == 1
+
+# Opt-in (stade_gpu keyword `keep_forward`, default from the variable STADE_KEEP_FORWARD=1): the scratch array of a forward cuBLAS product stays alive until the adjoint stage that computes the same product, which then skips it.
+cgen_keep_forward() = get(ENV, "STADE_KEEP_FORWARD", "0") == "1"
+
+# The signature of the gemm of a plan without its scratch array and its beta: two plans with the same call compute the same product into a scratch array.
+# The conditions need not agree: the kept variable is nothing when the forward gemm did not run, and a kept array is the product whatever the adjoint condition says.
+function cgen_cublas_signature(plan, scratch::Symbol)
+    sub(e) = e === scratch ? :__SC : (e isa Expr ? Expr(e.head, Any[sub(x) for x in e.args]...) : e)
+    c = plan.call
+    # gemm!: beta is the seventh element. cublasDgemmStridedBatched: beta is the fifteenth.
+    (c isa Expr && c.head === :call && length(c.args) in (8, 19)) || return nothing
+    bpos = length(c.args) == 8 ? 7 : 15
+    return sub(Expr(:call, Any[c.args[i] for i in eachindex(c.args) if i != bpos]...))
+end
+
 # Adds the contraction twin of every kernel that has one and wraps the launch statement: the twin when its condition holds, the statement as it was otherwise.
 # A forward product gets one tiled kernel. An adjoint product gets a kernel that stores the seeds in a scratch array (allocated by the host function) and one
 # tiled kernel per atomic statement.
-function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin::Int = cgen_contraction_min(), cublas::Int = 0)
+function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin::Int = cgen_contraction_min(), cublas::Int = 0, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather())
     fwd = Dict{Symbol,Any}()
     nar = Dict{Symbol,Any}()
     rows = Dict{Symbol,Any}()
@@ -16216,24 +16723,24 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
         (cgen_is_coarse_variant(k) || endswith(string(nm), "_p!")) && continue
         d = cgen_contraction_kernel(k; cmin)
         if d !== nothing
-            fwd[nm] = cgen_contraction_emit(d; cmin)
-            if cublas > 0 && get(d, :accs, nothing) === nothing && get(d, :batchvar, nothing) === nothing
+            fwd[nm] = cgen_contraction_emit(d; cmin, gather = conv_gather)
+            if cublas > 0 && get(d, :accs, nothing) === nothing
                 sc = Symbol("__cfs_", nm)
                 kf = cgen_cublas_forward(k, sc)
-                cpf = kf === nothing ? nothing : cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0)
-                cpf === nothing || (fcub[nm] = (kdef = kf.kdef, name = kf.name, plan = cpf, scratch = sc, size = Expr(:call, :*, d.Mh, d.Nh)))
+                cpf = kf === nothing ? nothing : cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched)
+                cpf === nothing || (fcub[nm] = (kdef = kf.kdef, name = kf.name, plan = cpf, scratch = sc, size = get(d, :batchvar, nothing) === nothing ? Expr(:call, :*, d.Mh, d.Nh) : Expr(:call, :*, Expr(:call, :*, d.Mh, d.Nh), d.Bh)))
             end
             # a single sum of an output 16 to 32 wide: a tile of 16 or 32 columns (a 64-wide tile wastes 50 to 75 percent of its products)
             # a convolution with 16 or 32 output channels (the rows): a tile of 16 or 32 rows
             if get(d, :accs, nothing) === nothing && d.batchvar === nothing && cmin >= 1 && get(d, :convk, false) && cgen_contraction_rowtiles()
-                rows[nm] = [(bm, cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => string("_m", bm, "_t!"))),)); cmin, bm)) for bm in (16, 32)]
+                rows[nm] = [(bm, cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => string("_m", bm, "_t!"))),)); cmin, bm, gather = conv_gather)) for bm in (16, 32)]
             end
             # a convolution over a small feature map has too few 64 x 64 tiles to fill the device: a twin of 32 x 32 tiles (four times the blocks)
             if get(d, :accs, nothing) === nothing && d.batchvar === nothing && cmin >= 1 && get(d, :convk, false) && cgen_contraction_gridtiles()
-                grid[nm] = cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => "_g32_t!")),)); cmin, bn = 32, bm = 32)
+                grid[nm] = cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => "_g32_t!")),)); cmin, bn = 32, bm = 32, gather = conv_gather)
             end
             if get(d, :accs, nothing) === nothing && d.batchvar === nothing && cmin >= 1
-                nar[nm] = [(bn, cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => string("_n", bn, "_t!"))),)); cmin, bn)) for bn in (16, 32)]
+                nar[nm] = [(bn, cgen_contraction_emit(merge(d, (name = Symbol(replace(string(d.name), "_t!" => string("_n", bn, "_t!"))),)); cmin, bn, gather = conv_gather)) for bn in (16, 32)]
             end
             continue
         end
@@ -16245,6 +16752,30 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
         adj[nm] = (a = a, ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = isempty(resid) || a.conv) for d2 in a.descs], fs = a.fstage === nothing ? nothing : cgen_contraction_emit(a.fstage.desc; cmin))
     end
     (isempty(fwd) && isempty(adj)) && return (host, kernels)
+    # A forward product that an adjoint stage computes again (the same operands, the same gemm): the forward scratch array is kept in a variable of the host function and the adjoint stage
+    # reads it. Both launches must be single and outside every loop, and the variable is nothing when the forward gemm did not run (then the stage runs as before).
+    keepvar = Dict{Symbol,Symbol}(); adjkeep = Dict{Symbol,Symbol}()
+    if keep_forward && cublas > 0 && !isempty(fcub) && !isempty(adj)
+        nlaunch, ntop = cgen_launch_counts(host, backend.launch_macro)
+        once(b) = cgen_launch_once(nlaunch, ntop, b)
+        fsig = Dict{Symbol,Any}(); asig = Dict{Symbol,Any}()
+        for (nm, fc) in fcub
+            once(nm) && (fsig[nm] = cgen_cublas_signature(fc.plan, fc.scratch))
+        end
+        for (nm, A) in adj
+            (A.a.fstage === nothing || !once(nm) || length(A.a.fstage.scratch) != 1) && continue
+            sp = cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched)
+            sp === nothing && continue
+            asig[nm] = cgen_cublas_signature(sp, A.a.fstage.scratch[1])
+        end
+        for (fnm, fs_) in fsig
+            fs_ === nothing && continue
+            ms = [anm for (anm, as_) in asig if as_ == fs_]
+            others = [f2 for (f2, g2) in fsig if g2 == fs_]
+            (length(ms) == 1 && length(others) == 1) || continue
+            keepvar[fnm] = Symbol("__kp_", fnm); adjkeep[ms[1]] = keepvar[fnm]
+        end
+    end
     used = Set{Symbol}()
     fits(t, call) = Expr(:call, :>=, Expr(:call, Expr(:., :CUDA, QuoteNode(:maxthreads)), Expr(:macrocall, backend.launch_macro, nothing, Expr(:(=), :launch, false), call)), 256)
     tiled(t, call) = Expr(:macrocall, backend.launch_macro, nothing, Expr(:(=), backend.threads_kw, Expr(:tuple, 16, 16)), Expr(:(=), backend.blocks_kw, t.bz === nothing ? Expr(:tuple, t.bx, t.by) : Expr(:tuple, t.bx, t.by, t.bz)), Expr(:(=), :shmem, t.shmem), call)
@@ -16288,7 +16819,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
                         if launch !== nothing
                             fbody = Any[Expr(:(=), fc.scratch, Expr(:call, Expr(:curly, :CuArray, :Float64), :undef, fc.size)), fc.plan.call,
                                         Expr(:macrocall, backend.launch_macro, nothing, launch.args[3:end-1]..., Expr(:call, fc.name, plain.args[2:end]..., fc.scratch)),
-                                        cgen_free_scratch(fc.scratch)]
+                                        haskey(keepvar, base) ? Expr(:(=), keepvar[base], fc.scratch) : cgen_free_scratch(fc.scratch)]
                             res = emit_if(fc.plan.cond, fbody, Any[res])
                         end
                     end
@@ -16306,16 +16837,24 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
                     kargs = Any[A.a.scratch...]
                     if A.fs !== nothing
                         fsc = A.a.fstage.scratch
+                        kept = haskey(adjkeep, base)
                         for sc in fsc
-                            push!(body, Expr(:(=), sc, zeros_expr))
+                            kept || push!(body, Expr(:(=), sc, zeros_expr))
                             push!(kargs, sc)
                         end
                         fcall = Expr(:call, A.fs.name, plain.args[2:end]..., fsc...)
                         # the probe stands in an operand array for each scratch array: the same element type and rank
                         fprobe = Expr(:call, A.fs.name, plain.args[2:end]..., (A.a.fstage.desc.A.arr for _ in fsc)...)
                         push!(cans, A.fs.can); push!(fitl, fits(A.fs, fprobe))
-                        sp = cublas > 0 ? cgen_cublas_stage_plan(A.a.fstage, cublas) : nothing
-                        push!(body, sp === nothing ? tiled(A.fs, fcall) : emit_if(sp.cond, Any[sp.call], Any[tiled(A.fs, fcall)]))
+                        sp = cublas > 0 ? cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched) : nothing
+                        stage = sp === nothing ? tiled(A.fs, fcall) : emit_if(sp.cond, Any[sp.call], Any[tiled(A.fs, fcall)])
+                        if kept
+                            # the forward gemm of the same product ran: its scratch array is the sum of the products, no zero fill and no second gemm
+                            kv = adjkeep[base]
+                            push!(body, emit_if(Expr(:call, :!==, kv, :nothing), Any[Expr(:(=), fsc[1], kv), Expr(:(=), kv, :nothing)], Any[Expr(:(=), fsc[1], zeros_expr), stage]))
+                        else
+                            push!(body, stage)
+                        end
                     end
                     push!(body, Expr(:macrocall, backend.launch_macro, nothing, launch.args[3:end-1]..., Expr(:call, A.a.ka_name, plain.args[2:end]..., kargs...)))
                     for (t, d) in zip(A.ts, A.a.descs)
@@ -16346,6 +16885,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
     end
     newhost = walk(host)
     isempty(used) && return (host, kernels)
+    isempty(keepvar) || pushfirst!(newhost.args[2].args, Any[Expr(:(=), v, :nothing) for v in sort(collect(values(keepvar)); by = string)]...)
     newk = copy(kernels)
     for nm in sort(collect(used); by = string)
         if haskey(fwd, nm)
@@ -17875,6 +18415,12 @@ function val_generate_baseline(kernel, primal_expr::Expr;
                 if maximum(abs.(y0); init = 0.0) == 0.0
                     error("candidate baseline's observed primal output is identically zero -- " *
                           "nothing would be exercised, so every derivative check would pass vacuously")
+                end
+# The same hazard in a milder form: the output is not zero, but the primal wrote nothing new (clamped_sumsq with every u[i] <= 0 adds 0.0 to a
+# loss that starts nonzero). The device run then reports changed = 0 and VACUOUS, although the code under test is fine.
+                if y0 == x0
+                    error("candidate baseline is left unchanged by the primal -- " *
+                          "no array element or scalar result differs from its input, so every derivative check would pass vacuously")
                 end
                 if !(all(isfinite, y0) && maximum(abs.(y0); init = 0.0) <= max_output_magnitude)
                     cur_hi = max(1, div(cur_hi + 1, 2))
@@ -21490,12 +22036,13 @@ function cgen_colblock_apply(host::Expr, kernels::Vector{Expr}, backend; minN::I
 end
 
 function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(),
-                   warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, init_hosts = nothing, serial_loops::Bool = true, glue_kernels::Bool = true)
+                   warp_atomics::Bool = true, warp_runs::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, init_hosts = nothing, serial_loops::Bool = true, glue_kernels::Bool = true)
     shared_private === false && (backend = merge(backend, (shared_private = false,)))
     coarsen > 1 && backend.kernel_tag == "cuda" && (backend = merge(backend, (coarsen = Int(coarsen), coarsen_min = Int(coarsen_min), coarsen_fill = Int(coarsen_fill), coarsen_occ = Float64(coarsen_occ))))
     shared_private isa Bool || (backend = merge(backend, (private_min_ratio = Int(shared_private),)))
     hoist_atomics || (backend = merge(backend, (hoist_atomics = false,)))
     warp_atomics || (backend = merge(backend, (warp_atomics = false,)))
+    warp_runs || (backend = merge(backend, (warp_runs = false,)))
     sync_free_reduce || (backend = merge(backend, (sync_free_reduce = false,)))
     reduce_block || (backend = merge(backend, (reduce_block = false,)))
     p = precision === nothing ? backend.default_precision : precision
@@ -21519,7 +22066,7 @@ function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:Abstrac
     backend.kernel_tag == "cuda" && skip_empty && ((host, kernels, empty_launches) = cgen_skip_empty(host, kernels, backend))
     fresh = Symbol[]
     backend.kernel_tag == "cuda" && fresh_gradient && ((host, kernels, fresh) = cgen_fresh_gradient(host, kernels, backend))
-    backend.kernel_tag == "cuda" && contraction >= 1 && ((host, kernels) = cgen_contraction_apply(host, kernels, backend; cmin = Int(contraction), cublas = Int(cublas)))
+    backend.kernel_tag == "cuda" && contraction >= 1 && ((host, kernels) = cgen_contraction_apply(host, kernels, backend; cmin = Int(contraction), cublas = Int(cublas), keep_forward, cublas_batched, conv_gather = conv_gather && p === Float64))
     backend.kernel_tag == "cuda" && split_reduce >= 2 && ((host, kernels) = cgen_split_apply(host, kernels, Int(split_reduce), backend; min_inner = Int(split_min_inner), max_out = Int(split_max_out), gather = Int(split_gather), fallback = Int(split_fallback), coalesce = split_coalesce))
     backend.kernel_tag == "cuda" && row_block >= 1 && ((host, kernels) = cgen_rowblock_apply(host, kernels, backend; minN = Int(row_block)))
     backend.kernel_tag == "cuda" && col_block >= 1 && ((host, kernels) = cgen_colblock_apply(host, kernels, backend; minN = Int(col_block)))
@@ -21536,17 +22083,22 @@ function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:Abstrac
         (host, kernels) = cgen_glue_apply(host, kernels, backend)
         dead_scalars && (kernels = Expr[i > nk0 ? cgen_dead_scalars(k, inbounds) : k for (i, k) in enumerate(kernels)])
     end
+    # the gate runs last among the passes that make kernels; the helper definitions follow the calls that are left
+    if cgen_warp_atomics_on(backend)
+        kernels = Expr[cgen_warp_gate(k, backend) for k in kernels]
+        helpers = cgen_warp_helpers_prune(helpers, kernels)
+    end
     fresh_check && (host = cgen_fresh_check(host, fresh))
     host = cgen_guard_prepend(cgen_fp_raise_append(host, backend.allowscalar_macro), expr)
     inbounds && (kernels = Expr[cgen_inbounds_wrap(k) for k in kernels])
     p === Float64 && return (host = host, kernels = kernels, helpers = helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
     return (host = cgen_convert_precision(host, p),
-            kernels = Expr[cgen_convert_precision(k, p) for k in kernels], helpers = plan.helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
+            kernels = Expr[cgen_convert_precision(k, p) for k in kernels], helpers = helpers, dead_stacks = dead_stacks, compact_stacks = compact_stacks, stack_init = stack_init, fresh = fresh, empty_launches = empty_launches)
 end
 
-stade_cuda(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true,
-           sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
-    stade_gpu(expr, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels)
+stade_cuda(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true, warp_runs::Bool = true,
+           sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
+    stade_gpu(expr, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, warp_runs, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, keep_forward, cublas_batched, conv_gather, skip_empty, row_block, col_block, serial_loops, glue_kernels)
 stade_amdgpu(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
     stade_gpu(expr, cgen_backend_amdgpu(); precision, reduction_threshold, inbounds, dead_scalars)
 stade_metal(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
@@ -21558,7 +22110,7 @@ stade_metal(expr::Expr; precision::Union{Nothing, Type{<:AbstractFloat}} = nothi
 # reduction emits BOTH an atomic-accumulate kernel and a mapreduce call, and picks between them at run time on the
 # loop's own trip count; reduction_threshold sets where that switch happens.
 function stade_gpu_file(in_path::String, out_path::String, backend; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(),
-                        warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
+                        warp_atomics::Bool = true, warp_runs::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
     defs = io_read_kernel_bundle(in_path)
     kernels = Expr[]
     hosts = Expr[]
@@ -21568,7 +22120,7 @@ function stade_gpu_file(in_path::String, out_path::String, backend; precision::U
     # two functions that take stacks may share one `initstacks_*`: neither may change it then
     nclaim = count(d -> d isa Expr && d.args[1] isa Expr && !startswith(string(d.args[1].args[1]), "initstacks_") && any(a -> a isa Symbol && endswith(string(a), "_stack"), d.args[1].args[2:end]), defs)
     for expr in defs
-        plan = stade_gpu(expr, backend; precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels, init_hosts = (nclaim > 1 ? nothing : inits))
+        plan = stade_gpu(expr, backend; precision, reduction_threshold, warp_atomics, warp_runs, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, keep_forward, cublas_batched, conv_gather, skip_empty, row_block, col_block, serial_loops, glue_kernels, init_hosts = (nclaim > 1 ? nothing : inits))
         append!(kernels, plan.kernels)
         push!(hosts, plan.host)
         for h in plan.helpers
@@ -21587,9 +22139,9 @@ function stade_gpu_file(in_path::String, out_path::String, backend; precision::U
     return out_path
 end
 
-stade_cuda_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true,
-                sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
-    stade_gpu_file(in_path, out_path, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty, row_block, col_block, serial_loops, glue_kernels)
+stade_cuda_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), warp_atomics::Bool = true, warp_runs::Bool = true,
+                sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true) =
+    stade_gpu_file(in_path, out_path, cgen_backend_cuda(); precision, reduction_threshold, warp_atomics, warp_runs, sync_free_reduce, reduce_block, hoist_atomics, shared_private, gather_stencil, coarsen, coarsen_min, coarsen_fill, coarsen_occ, inbounds, dead_scalars, merge_accum, split_reduce, split_fallback, split_min_inner, split_max_out, split_gather, contraction, reuse_stored, dead_stack, fresh_gradient, fresh_check, split_coalesce, cublas, keep_forward, cublas_batched, conv_gather, skip_empty, row_block, col_block, serial_loops, glue_kernels)
 stade_amdgpu_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
     stade_gpu_file(in_path, out_path, cgen_backend_amdgpu(); precision, reduction_threshold, inbounds, dead_scalars)
 stade_metal_file(in_path::String, out_path::String; precision::Union{Nothing, Type{<:AbstractFloat}} = nothing, reduction_threshold::Int = cgen_reduction_threshold_default(), inbounds::Bool = true, dead_scalars::Bool = true) =
@@ -22178,7 +22730,7 @@ end
 function val_count_atomic_sites(expr, atomic_macro)
     expr isa Expr || return 0
     n = (expr.head == :macrocall && !isempty(expr.args) && expr.args[1] == atomic_macro) ? 1 : 0
-    n += (expr.head == :call && !isempty(expr.args) && expr.args[1] === cgen_warp_add_name()) ? 1 : 0
+    n += (expr.head == :call && !isempty(expr.args) && (expr.args[1] === cgen_warp_add_name() || expr.args[1] === cgen_warp_runs_name())) ? 1 : 0
     n += (expr.head == :(=) && expr.args[1] isa Expr && expr.args[1].head === :ref && expr.args[1].args[1] === :__shr) ? 4 : 0
     for a in expr.args
         n += val_count_atomic_sites(a, atomic_macro)
@@ -22194,7 +22746,7 @@ function stade_validate_gpu_file(in_path::String, out_path::String, backend;
                                   keep_push_pop::Bool = false, fuse_ii_loops::Bool = false,
                                   mode::Symbol = :adjoint,
                                   reduction_threshold::Int = cgen_reduction_threshold_default(),
-                                  warp_atomics::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
+                                  warp_atomics::Bool = true, warp_runs::Bool = true, sync_free_reduce::Bool = true, reduce_block::Bool = true, hoist_atomics::Bool = true, gather_stencil::Union{Bool,Integer} = true, shared_private::Union{Bool,Integer} = true, coarsen::Integer = 1, coarsen_min::Integer = 256, coarsen_fill::Integer = 65536, coarsen_occ::Real = 0.6, inbounds::Bool = true, dead_scalars::Bool = true, merge_accum::Bool = true, split_reduce::Integer = 16, split_fallback::Integer = 8, split_min_inner::Integer = 256, split_max_out::Integer = 32768, split_gather::Integer = 4, contraction::Integer = 256, reuse_stored::Integer = 1, dead_stack::Integer = 2, fresh_gradient::Bool = false, fresh_check::Bool = false, split_coalesce::Bool = true, cublas::Int = 67108864, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), skip_empty::Bool = true, row_block::Integer = 256, col_block::Integer = 256, serial_loops::Bool = true, glue_kernels::Bool = true)
     keep_push_pop &&
         error("stade_validate_gpu_file: keep_push_pop=true has no GPU target -- :stack mode's push!/pop! is inherently host-only")
     mode in (:adjoint, :hvp) ||
@@ -22208,13 +22760,13 @@ function stade_validate_gpu_file(in_path::String, out_path::String, backend;
 
     gen_out = mode == :hvp ? agen_hvp_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops) :
                              agen_adjoint_unrolled(primal_expr; keep_push_pop = false, fuse_ii_loops = fuse_ii_loops)
-    gpu_init = stade_gpu(gen_out.initstacks, backend; warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels)
+    gpu_init = stade_gpu(gen_out.initstacks, backend; warp_atomics = warp_atomics, warp_runs = warp_runs, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, keep_forward, cublas_batched, conv_gather, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels)
     # reduction_threshold reaches the GPU parity oracle. Without it the choice had
     # no test that ran on a device: validate_corpus is CPU and
     # validate_offload counts loops. That is how a `dot` call no cuBLAS on
     # this cluster can execute, and a whole-array lowering of a partial
     # range, both survived in emitted code.
-    gpu_gen  = stade_gpu(mode == :hvp ? gen_out.hvp : gen_out.adjoint, backend; reduction_threshold = reduction_threshold, warp_atomics = warp_atomics, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels, init_hosts = Dict{Symbol,Expr}(gpu_init.host.args[1].args[1] => gpu_init.host))
+    gpu_gen  = stade_gpu(mode == :hvp ? gen_out.hvp : gen_out.adjoint, backend; reduction_threshold = reduction_threshold, warp_atomics = warp_atomics, warp_runs = warp_runs, sync_free_reduce = sync_free_reduce, reduce_block = reduce_block, hoist_atomics = hoist_atomics, shared_private = shared_private, gather_stencil = gather_stencil, coarsen = coarsen, coarsen_min = coarsen_min, coarsen_fill = coarsen_fill, coarsen_occ = coarsen_occ, inbounds = inbounds, dead_scalars = dead_scalars, merge_accum = merge_accum, split_reduce = split_reduce, split_fallback = split_fallback, split_min_inner = split_min_inner, split_max_out = split_max_out, split_gather, contraction = contraction, reuse_stored = reuse_stored, dead_stack = dead_stack, fresh_gradient = fresh_gradient, fresh_check, split_coalesce, cublas, keep_forward, cublas_batched, conv_gather, skip_empty = skip_empty, row_block = row_block, col_block = col_block, serial_loops = serial_loops, glue_kernels = glue_kernels, init_hosts = Dict{Symbol,Expr}(gpu_init.host.args[1].args[1] => gpu_init.host))
     gpu_init = merge(gpu_init, (host = cgen_shrink_stacks(gpu_init.host, gpu_gen.dead_stacks, gpu_gen.compact_stacks),))
     stack_arg_names = Symbol[a for a in gen_out.initstacks.args[1].args[2:end]]
     seeds = [val_random_values_like(kernel, baseline.values) for _ in 1:trials]
