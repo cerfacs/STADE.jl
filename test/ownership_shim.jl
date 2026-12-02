@@ -65,6 +65,7 @@ TArray(a::Array{T,N}) where {T,N} = TArray{T,N}(a, (NEXTID[] += 1))
 _tundef(::Type{T}, dims...) where {T} = (a = Array{T}(undef, dims...); T <: AbstractFloat && fill!(a, T(NaN)); a)
 TArray{T}(::UndefInitializer, dims::Integer...) where {T} = TArray(_tundef(T, dims...))
 TArray{T}(::UndefInitializer, dims::Tuple) where {T} = TArray(_tundef(T, dims...))
+zeros(::Type{T}, dims::Integer...) where {T} = TArray(Base.zeros(T, dims...))   # CUDA.zeros(Float64, n), a zero scratch array of the host function
 const CuArray = TArray   # CUDA.CuArray{T}(undef, n), as the JACC twin's host code allocates its scratch
 TArray{T,N}(::UndefInitializer, dims::Integer...) where {T,N} = TArray(_tundef(T, dims...))
 TArray{T,N}(::UndefInitializer, dims::Tuple) where {T,N} = TArray(_tundef(T, dims...))
@@ -206,7 +207,7 @@ function launch(f, args::Tuple, th::Tuple, bl::Union{Integer,Tuple}, sh::Integer
     ORDER[] == :descending && reverse!(blocks)
     ORDER[] == :shuffled && Main.STADE.val_shuffle!(RNG[], blocks)
     for b in blocks
-        ST.shared = zeros(Float64, sh ÷ 8)
+        ST.shared = Base.zeros(Float64, sh ÷ 8)
         resume = [Channel{Nothing}(1) for _ in 1:n]
         paused = [Channel{Symbol}(1) for _ in 1:n]
         errs = Any[]
@@ -349,12 +350,36 @@ end
 # CUDA.CUBLAS.gemm! (the cuBLAS offload of the adjoint products, `cublas`): C = alpha * op(A) * op(B) + beta * C on the host, logged in LAUNCHED
 module CUBLAS
 using LinearAlgebra
-import ..LAUNCHED
+import ..LAUNCHED, ..TArray
 function gemm!(tA::Char, tB::Char, alpha, A, B, beta, C)
     push!(LAUNCHED, "cublas_gemm!")
     mul!(C, tA == 'T' ? transpose(A) : A, tB == 'T' ? transpose(B) : B, alpha, beta)
     return C
 end
+# CUDA.CUBLAS.cublasDgemmStridedBatched (the batched forward products of `STADE_CUBLAS_BATCHED=1`): C_b = alpha * op(A_b) * op(B_b) + beta * C_b on the host for each of the `batch`
+# matrices, logged in LAUNCHED. The pointers are `pointer(array, i)` of the generated code: an array and the position of the first element.
+struct TPtr
+    a::TArray
+    i::Int
+end
+const CUBLAS_OP_N = 0
+const CUBLAS_OP_T = 1
+handle() = :handle
+function cublasDgemmStridedBatched(h, ta, tb, m, n, k, alpha, A::TPtr, lda, sA, B::TPtr, ldb, sB, beta, C::TPtr, ldc, sC, batch)
+    push!(LAUNCHED, "cublas_gemm_batched!")
+    for b in 0:batch - 1, j in 1:n, i in 1:m
+        s = 0.0
+        for l in 1:k
+            av = ta == CUBLAS_OP_N ? A.a.data[A.i + b * sA + (i - 1) + (l - 1) * lda] : A.a.data[A.i + b * sA + (l - 1) + (i - 1) * lda]
+            bv = tb == CUBLAS_OP_N ? B.a.data[B.i + b * sB + (l - 1) + (j - 1) * ldb] : B.a.data[B.i + b * sB + (j - 1) + (l - 1) * ldb]
+            s += av * bv
+        end
+        p = C.i + b * sC + (i - 1) + (j - 1) * ldc
+        C.a.data[p] = alpha * s + (beta == 0 ? 0.0 : beta * C.a.data[p])
+    end
+    return nothing
+end
 end # module CUBLAS
 
 end # module CUDA
+Base.pointer(a::CUDA.TArray, i::Integer) = CUDA.CUBLAS.TPtr(a, Int(i))

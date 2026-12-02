@@ -20,13 +20,13 @@ isdefined(Main, :ADJ_CASES) || include(joinpath(@__DIR__, "validate_adjoint_cont
 isdefined(Main, :CON_CASES) || include(joinpath(@__DIR__, "validate_contraction.jl"))
 using Random
 
-function cub_run(src::String, entry::Symbol, args, cub::Union{Int,Nothing}; contraction::Int = 1)
+function cub_run(src::String, entry::Symbol, args, cub::Union{Int,Nothing}; contraction::Int = 1, extra = (;))
     con_init!()
-    return Base.invokelatest(cub_run_body, src, entry, args, cub, contraction)
+    return Base.invokelatest(cub_run_body, src, entry, args, cub, contraction, extra)
 end
-function cub_run_body(src::String, entry::Symbol, args, cub, contraction)
+function cub_run_body(src::String, entry::Symbol, args, cub, contraction, extra = (;))
     Main.CUDA.MAXT[] = name -> 1024
-    kw = (warp_atomics = false, shared_private = false, split_reduce = 0, contraction = contraction)
+    kw = (warp_atomics = false, shared_private = false, split_reduce = 0, contraction = contraction, extra...)
     plan = cub === nothing ? STADE.stade_gpu(Meta.parse(src), STADE.cgen_backend_cuda(); kw...) : STADE.stade_gpu(Meta.parse(src), STADE.cgen_backend_cuda(); kw..., cublas = cub)
     for k in plan.kernels; Core.eval(Main, k); end
     Core.eval(Main, plan.host)

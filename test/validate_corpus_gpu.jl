@@ -45,6 +45,7 @@ include(joinpath(@__DIR__, "..", "src", "STADE.jl"))
 # `preamble` field and STADE.jgen_preamble() build for a remotely
 # submitted script. The `using`/`import` lines below are the live-
 # execution equivalent of that preamble text.
+using Random
 using CUDA
 import JACC
 JACC.@init_backend
@@ -351,7 +352,7 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
                               int_lo::Int = 3, int_hi::Int = 5, grow_max::Int = 512, max_output_magnitude::Float64 = 1e6, scale::Float64 = 1.0,
                               reduction_threshold::Int = STADE.cgen_reduction_threshold_default(),
                               fresh_gradient::Bool = false, serial_loops::Bool = true, glue_kernels::Bool = true, jacc_glue::Bool = glue_kernels, jacc_async::Bool = true, jacc_async_wait::Bool = true,
-                              jacc_split_min_inner::Int = 256, jacc_split_max_out::Int = 32768, jacc_split_reduce::Int = 16, jacc_warp::Bool = true, jacc_contraction::Int = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Int = 64,
+                              jacc_split_min_inner::Int = 256, jacc_split_max_out::Int = 32768, jacc_split_reduce::Int = 16, jacc_warp::Bool = true, warp_runs::Bool = true, jacc_contraction::Int = 256, jacc_dead_pops::Bool = true, jacc_tile_fill::Int = 64,
                               truth::Union{Bool,Symbol} = :on_fail, int_pin::Dict{Symbol,Int} = Dict{Symbol,Int}(),
                               float_range::Dict{Symbol,Tuple{Float64,Float64}} = Dict{Symbol,Tuple{Float64,Float64}}())
     # truth: :off, :on_fail (the BigFloat truth decides a trial that differs from the CPU by more than rtol), :always; true and false mean :always and :off
@@ -374,6 +375,19 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
     jacc_atomic_macro = Expr(:., :Atomix, QuoteNode(Symbol("@atomic")))
 
     results = NamedTuple[]
+    # each result line is printed (and flushed) as soon as its kernel and mode are done, with a `~ start` line before the next one: a job that is killed on a slow kernel
+    # still returns what it checked and names the kernel (CORP7 ran 110 minutes in one CPU reference call and returned nothing)
+    printed = 0
+    function emit_new()
+        for r in results[printed + 1:end]
+            println(rpad("$(r.kernel) [$(r.mode)/$(r.backend)]", 38), " ", r.status,
+                    isnan(r.max_rel_err) ? "" : "  max_rel_err=$(round(r.max_rel_err, sigdigits = 4))",
+                    "  changed=$(r.elements_changed)",
+                    hasproperty(r, :ints) ? "  rtol=$(round(r.rtol, sigdigits = 3)) tr_cpu=$(round(r.tr_cpu, sigdigits = 3)) tr_dev=$(round(r.tr_dev, sigdigits = 3)) via_truth=$(r.via_truth) ints=$(r.ints)" : "")
+        end
+        printed = length(results)
+        flush(stdout)
+    end
     # int_pin names integer arguments to fix; each kernel takes the pins it has, and a pin that no kernel in the run has is an error
     pins_of = Dict{String,Dict{Symbol,Int}}()
     ranges_of = Dict{String,Dict{Symbol,Tuple{Float64,Float64}}}()
@@ -392,6 +406,9 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
         # draws every integer from [0, 2] and leaves its baselines behind, and a GPU
         # run inheriting that draw executes no device code and reports a pass
         yp = STADE.io_gpu_yaml_path(path)
+        # one seed per kernel name: a run draws the same baselines every time, so a difference between two runs comes from the code and not from the draw
+        # (CORP4 drew u <= 0 for clamped_sumsq from the unseeded generator and reported four VACUOUS checks)
+        Random.seed!(STADE.val_stable_seed(name))
         # int_lo/int_hi reach the draw so a run can be forced past one warp. A race between
         # threads of the same warp is serialised by the hardware, so every integer argument a
         # corpus baseline draws by default (3 to 5) hides a lost-update race completely --
@@ -415,6 +432,7 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
         STADE.val_coerce_int_arrays!(kernel, baseline.values)
 
         for mode in modes
+        emit_new(); println("  ~ start ", name, " ", mode); flush(stdout)
         # ---- step 1: differentiate the monoprocessor primal ---------
         local gen_out
         try
@@ -443,8 +461,8 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
         # ---- step 2 + 3: CUDA codegen, then execute ------------------
         if run_cuda
             try
-                plan_init = STADE.stade_gpu(gen_out.initstacks, cuda_backend)
-                plan_gen  = STADE.stade_gpu(gen_expr, cuda_backend; reduction_threshold, fresh_gradient, serial_loops, glue_kernels, init_hosts = Dict{Symbol,Expr}(plan_init.host.args[1].args[1] => plan_init.host))
+                plan_init = STADE.stade_gpu(gen_out.initstacks, cuda_backend; warp_runs)
+                plan_gen  = STADE.stade_gpu(gen_expr, cuda_backend; warp_runs, reduction_threshold, fresh_gradient, serial_loops, glue_kernels, init_hosts = Dict{Symbol,Expr}(plan_init.host.args[1].args[1] => plan_init.host))
                 plan_init = merge(plan_init, (host = STADE.cgen_shrink_stacks(plan_init.host, plan_gen.dead_stacks, plan_gen.compact_stacks),))
                 if write_generated
                     open(joinpath(dir, name * suffix * "_cuda.jl"), "w") do f
@@ -506,12 +524,7 @@ function validate_corpus_gpu(dir::String = "val-corpus"; trials::Int = 3,
         end
     end
 
-    for r in results
-        println(rpad("$(r.kernel) [$(r.mode)/$(r.backend)]", 38), " ", r.status,
-                isnan(r.max_rel_err) ? "" : "  max_rel_err=$(round(r.max_rel_err, sigdigits = 4))",
-                "  changed=$(r.elements_changed)",
-                hasproperty(r, :ints) ? "  rtol=$(round(r.rtol, sigdigits = 3)) tr_cpu=$(round(r.tr_cpu, sigdigits = 3)) tr_dev=$(round(r.tr_dev, sigdigits = 3)) via_truth=$(r.via_truth) ints=$(r.ints)" : "")
-    end
+    emit_new()
     bad = count(r -> r.status != :ok, results)
     println("\n", length(results) - bad, "/", length(results), " checks passed",
             bad == 0 ? "" : "   *** $bad NOT OK ***")
