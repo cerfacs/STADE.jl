@@ -36,13 +36,14 @@ function fphg_run(env, primal, pins, floats, gs, prep, dprep, regime::Symbol; se
     dev_init = sg_eval_plan!(env.mod, plan_init); dev_hvp = sg_eval_plan!(env.mod, plan_hvp)
     d = fph_call(dev_hvp, dev_init, kernel, int_args, vals, seedv, D, dseed, snames; wrap = env.wrap, tohost = env.tohost)
     err = isempty(d.raised) && isempty(c.raised) ? fpt_rel(c.out, d.out) : 0.0
-    return (err = err, cpu_info = fph_info(c), dev_info = fph_info(d; tohost = env.tohost), raised = c.raised, devraised = d.raised)
+    changed = isempty(d.raised) ? count(!=(0.0), d.out) : 0
+    return (err = err, changed = changed, cpu_info = fph_info(c), dev_info = fph_info(d; tohost = env.tohost), raised = c.raised, devraised = d.raised)
 end
 
-function validate_fixedpoint_hvp_gpu_cpu(; verbose = true, only = String[])
+function validate_fixedpoint_hvp_gpu_cpu(; verbose = true, only = String[], envs = (("cuda", scc_env), ("jacc", spj_env)))
     checks = 0; bad = 0
     say(ok, msg) = (checks += 1; ok || (bad += 1; verbose && println("NOT OK ", msg)))
-    for (ename, mk) in (("cuda", scc_env), ("jacc", spj_env))
+    for (ename, mk) in envs
         env = mk()
         # the shapes that stay on the host (tier-B tables with an inline index do not ingest) are not device cases, as in validate_fixedpoint_gpu_cpu.jl
         host_only = Set{String}("fps_$(b)_$(n)" for (b, n) in fpv_shape_cases_host_only())
@@ -59,13 +60,14 @@ function validate_fixedpoint_hvp_gpu_cpu(; verbose = true, only = String[])
                         end
                         say(false, "$ename $name $regime: $msg"); continue
                     end
-                verbose && println(rpad(name, 26), " ", ename, " ", regime, ": err=", round(r.err, sigdigits = 3), " info=", r.dev_info)
+                verbose && println(rpad(name, 26), " ", ename, " ", regime, ": err=", round(r.err, sigdigits = 3), " changed=", r.changed, " info=", r.dev_info)
                 if regime === :cap
                     say(occursin("stopped on its cap", r.raised) && occursin("stopped on its cap", r.devraised), "$ename $name cap: CPU raised ($(first(r.raised, 60))), device raised ($(first(r.devraised, 60)))")
                     say(r.dev_info[4] >= 1 && r.dev_info[5] == 2, "$ename $name cap: device fp_info $(r.dev_info)")
                 else
                     say(isempty(r.raised) && isempty(r.devraised), "$ename $name $regime: raised on the CPU ($(r.raised)) or on the device ($(r.devraised))")
                     say(r.err <= 1e-9, "$ename $name $regime: device HVP against the CPU fixed-point HVP, err=$(r.err)")
+                    regime === :converged && say(r.changed > 0, "$ename $name converged: the device HVP has no nonzero output (a vacuous pass)")
                     say(r.cpu_info[[1, 2, 4, 5]] == r.dev_info[[1, 2, 4, 5]] && abs(r.cpu_info[3] - r.dev_info[3]) <= 1e-6 * max(r.cpu_info[3], 1e-30), "$ename $name $regime: fp_info CPU $(r.cpu_info) device $(r.dev_info)")
                 end
             end

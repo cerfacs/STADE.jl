@@ -1,7 +1,8 @@
 # Generator of kernels for the fixed-point adjoint of a solve loop at any depth: one solve body wrapped in an enclosing nest.
 # A solve loop is a counted loop with one guard (`for kk = 1:maxit`, `if rn > tol`). The nests are the shapes the detector can meet; no kernel is written by hand.
 #   fps_kernel(body, nest) -> Expr of one function named fps_<body>_<nest>
-#   body: :scalar (a scalar contraction, state x), :array (an array contraction in place, state u), :buf (a pointwise contraction into a buffer and a copy back, state w,
+#   body: :arr3, :arr3v, :arr4 (a Gauss-Seidel solve whose sweeps sit in 2, 2 or 3 more loops: the body nests loops to depth 3, 3 or 4; :arr3v has a variable trip count nl),
+#         :scalar (a scalar contraction, state x), :array (an array contraction in place, state u), :buf (a pointwise contraction into a buffer and a copy back, state w,
 #         the shape of a time-stepping solver: the sweeps can read the state as the loop left it) or :mid (the same with a scratch array written, read and written again)
 #   nest: see fps_nests()
 # Tests build the kernels from here, nothing in STADE.jl reads this file.
@@ -53,6 +54,16 @@ for kk@ = 1:maxit
     end
 end
 """, "@" => sfx)
+    # a Gauss-Seidel solve (the update of a point reads the new value of the point before it) whose sweeps sit inside 1 to 3 more loops: levels (nl, or 2), sweeps and cycles, 2 trips each
+    if body in (:arr3, :arr3v, :arr4)
+        loops = body === :arr3 ? [("lv@", "2")] : body === :arr3v ? [("lv@", "nl")] : [("lv@", "2"), ("cy@", "2")]
+        core = "for i@ = 1:n\n    j@ = i@ + 1\n    un@ = (f[j@] + u[j@ - 1] + u[j@ + 1]) / 2.5\n    rn@ = rn@ + (un@ - u[j@]) * (un@ - u[j@])\n    u[j@] = un@\nend\n"
+        inner = "for sw@ = 1:2\n" * fps_ind(core, 1) * "end\n"
+        for (v, hi) in reverse(loops)
+            inner = "for $v = 1:$hi\n" * fps_ind(inner, 1) * "end\n"
+        end
+        return replace("rn@ = 1.0\nfor kk@ = 1:maxit\n    if rn@ > tol\n        rn@ = 0.0\n" * fps_ind(inner, 2) * "    end\nend\n", "@" => sfx)
+    end
     t = body === :scalar ? """
 rn@ = 1.0
 for kk@ = 1:maxit
@@ -206,7 +217,7 @@ function fps_text(body::Symbol, nest::Symbol)
     isempty(b) && return nothing
     b *= fps_out(body)
     # the arguments are the names the text reads, in a fixed order
-    order = ["x0", "u", "w", "wo", "wn", "f", "c", "p", "pa", "ys", "out", "tol", "n", "nt", "ns", "maxit", "maxq"]
+    order = ["x0", "u", "w", "wo", "wn", "f", "c", "p", "pa", "ys", "out", "tol", "n", "nt", "ns", "nl", "maxit", "maxq"]
     used = [a for a in order if occursin(Regex("\\b" * a * "\\b"), b)]
     name = "fps_$(body)_$(nest)"
     return "function $name($(join(used, ", ")))\n" * fps_ind(b, 1) * "    return nothing\nend\n"

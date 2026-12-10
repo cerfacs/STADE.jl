@@ -10,10 +10,11 @@ isdefined(@__MODULE__, :fpv_cases) || include(joinpath(@__DIR__, "validate_fixed
 isdefined(@__MODULE__, :scc_env) || include(joinpath(@__DIR__, "validate_adjoint_split_cuda_cpu.jl"))
 isdefined(@__MODULE__, :spj_env) || include(joinpath(@__DIR__, "validate_adjoint_split_jacc_cpu.jl"))
 
-function validate_fixedpoint_gpu_cpu(; verbose = true, only = String[], sabotage = false)
+# `envs`: the devices, (name, constructor of the env); the stand-ins by default, validate_fixedpoint_device.jl passes the real CUDA and JACC of a V100 job
+function validate_fixedpoint_gpu_cpu(; verbose = true, only = String[], sabotage = false, envs = (("cuda", scc_env), ("jacc", spj_env)))
     checks = 0; bad = 0
     say(ok, msg) = (checks += 1; ok || (bad += 1; verbose && println("NOT OK ", msg)))
-    for (ename, mk) in (("cuda", scc_env), ("jacc", spj_env))
+    for (ename, mk) in envs
         env = mk()
         cases = Any[(dir, name, pins, floats, gs, prep, nothing) for (dir, name, pins, floats, gs, prep) in fpv_cases()]
         for (body, nest) in fpv_shape_cases()
@@ -33,19 +34,20 @@ function validate_fixedpoint_gpu_cpu(; verbose = true, only = String[], sabotage
                         end
                         say(false, "$ename $name $regime: $msg"); continue
                     end
-                verbose && println(rpad(name, 22), " ", ename, " ", regime, ": err=", round(r.err, sigdigits = 3), " info=", r.dev_info)
+                verbose && println(rpad(name, 22), " ", ename, " ", regime, ": err=", round(r.err, sigdigits = 3), " changed=", r.changed, " info=", r.dev_info)
                 if regime === :cap
                     say(r.raised && r.devraised && occursin("stopped on its cap", r.devmsg), "$ename $name cap: CPU raised ($(r.raised)), device raised ($(r.devraised): $(first(r.devmsg, 80))); the shadows of an adjoint that raised are not compared (the CPU one stops between the nests, the device one at its end)")
                     say(r.dev_info[4] >= 1 && r.dev_info[5] == 2, "$ename $name cap: device fp_info $(r.dev_info)")
                 else
                     say(r.err <= 1e-12 && !r.devraised && !r.raised, "$ename $name $regime: device vs CPU fixed-point adjoint err=$(r.err) (raised: $(r.raised)/$(r.devraised) $(r.devmsg))")
+                    regime === :converged && say(r.changed > 0, "$ename $name converged: the device adjoint changed no element (a vacuous pass)")
                 end
                 say(r.dev_info == r.cpu_info || (r.dev_info[1:2] == r.cpu_info[1:2] && r.dev_info[4:5] == r.cpu_info[4:5] && isapprox(r.dev_info[3], r.cpu_info[3]; rtol = 1e-6)), "$ename $name $regime: fp_info device $(r.dev_info) vs CPU $(r.cpu_info)")
             end
         end
     end
     # a converged loop whose reverse cannot settle: the CPU adjoint and the device one raise, and fp_info[5] is set on both
-    for (ename, mk) in (("cuda", scc_env), ("jacc", spj_env))
+    for (ename, mk) in envs
         isempty(only) || "fp_slow_linear" in only || continue
         r = try fpv_device("fp-corpus", "fp_slow_linear", Dict{Symbol,Int}(), Dict{Symbol,Float64}(), 4, nothing, mk(), :unsettled)
             catch e; say(false, "$ename fp_slow_linear unsettled: " * first(split(sprint(showerror, e), "\n"))); continue; end

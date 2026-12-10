@@ -194,6 +194,8 @@ function validate_hfuse(; sabotage::Bool = true, phases = (:units, :sabotage), s
                     check(false, "sabotage \"$label\": anchor found $n times")
                     continue
                 end
+                # SAB_ANCHORS_ONLY=1 checks that every anchor is found exactly once and runs no case
+                get(ENV, "SAB_ANCHORS_ONLY", "") == "1" && (check(true, "anchor \"$label\": found once"); continue)
                 path = joinpath(tmp, "STADE_sab.jl")
                 write(path, replace(text, old => new; count = 1))
                 script = """

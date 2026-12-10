@@ -33,6 +33,8 @@ fpv_cases() = Any[
     ("fp-corpus", "fp_scalar_cos", Dict(:maxit => 500), Dict(:c => 0.6, :tol => 1e-30), 4, nothing),
     ("fp-corpus", "fp_array_tanh", Dict(:n => 6, :maxit => 800), Dict(:c => 0.3, :tol => 1e-30), 8, nothing),
     ("fp-corpus", "fp_gauss_seidel", Dict(:n => 6, :maxit => 800), Dict(:tol => 1e-30), 8, nothing),
+    ("fp-corpus", "fp_gs_levels3", Dict(:n => 6, :nl => 2, :ns => 2, :maxit => 800), Dict(:tol => 1e-30), 8, nothing),
+    ("fp-corpus", "fp_gs_levels4", Dict(:n => 6, :nl => 2, :nc => 2, :ns => 2, :maxit => 800), Dict(:tol => 1e-30), 8, nothing),
     ("fp-corpus", "fp_mixed_state", Dict(:n => 5, :maxit => 800), Dict(:a => 0.5, :tol => 1e-30), 6, nothing),
     ("fp-corpus", "fp_two_loops", Dict(:maxit => 500), Dict(:a => 0.6, :b => 0.5, :tol => 1e-30), 4, nothing),
     ("counted-corpus", "phc_jacobi2d", Dict(:nint => 6, :maxit => 2000), Dict(:tol => 1e-28, :h2 => 0.02), 8, nothing),
@@ -175,14 +177,16 @@ function fpv_device_expr(primal, pins, floats, gs, prep, env, regime::Symbol = :
     a2, t2 = sg_build_call(kernel.sig, int_args, vals, seed, env.wrap)
     s2 = sg_init_stacks(dev_init, sg_stack_extra(snames, int_args, vals, env.wrap))
     devraised = false
+    pre2 = Dict(a => copy(env.tohost(ct.sh)) for (a, ct) in t2 if ct.kind == :array_float)
     r2 = try Base.invokelatest(dev_adj, a2..., s2...) catch e; devraised = true; first(sprint(showerror, e), 160) end
-    err = 0.0
+    err = 0.0; changed = 0
     for (a, ct) in t1
         ct.kind == :array_float || continue
         err = max(err, sg_relerr(ct.sh, env.tohost(t2[a].sh)))
+        changed += count(!=(0.0), env.tohost(t2[a].sh) .- pre2[a])
     end
     raised || devraised || (err = max(err, sg_scalar_err(count(a -> kernel.sig.kinds[a] == :scalar_float, kernel.sig.args), r1, r2)))
-    return (err = err, cpu_info = Float64.(s1[end]), dev_info = Float64.(env.tohost(s2[end])), raised = raised, devraised = devraised, devmsg = devraised ? r2 : "")
+    return (err = err, changed = changed, cpu_info = Float64.(s1[end]), dev_info = Float64.(env.tohost(s2[end])), raised = raised, devraised = devraised, devmsg = devraised ? r2 : "")
 end
 
 # the converged loop whose reverse cannot settle in as many sweeps as the loop has iterations: what the adjoint raises and what it leaves in fp_info
@@ -298,6 +302,94 @@ function fpv_converged_unit_checks(say)
     say(all(x -> x.array !== :w, M.cands) && any(x -> x.array === :wo, M.cands), "converged state: `w` (read between two writes) is not a candidate, `wo` is (got $([x.array for x in M.cands]))")
 end
 
+# The outcomes a user meets first, pinned as they are today (reproducer of a bug report: two linear solves in one kernel, and a solve that nests three loops).
+# Each expectation is the current behavior of the whitelist rule, not a proof that it must stay: a change that lifts a limit must change the line here on purpose.
+#   monolithic   solve 1, a right-hand side that reads the first guess `p`, solve 2: the unrolled reverse (the entry value of `p` is read before solve 2 overwrites it)
+#   part_solve1, part_solve2   each solve as its own root: the fixed-point reverse
+#   part_rhs     no counted-guard loop: the unrolled reverse and no log line
+#   deep_nest    one solve whose body nests three loops (levels, sweeps, points): the fixed-point reverse (the limit was 2 until v0.8.27, it is 4 now), run in four regimes
+#   deep_nest5   the same with five loops: the unrolled reverse, "deeper than 4"
+function fpv_repro_kernels()
+    solve1 = "    rn = 1.0\n    for k1 = 1:maxit\n        if rn > tol\n            rn = 0.0\n            for i = 2:n + 1\n                un = (f[i] + u[i - 1] + u[i + 1]) / (a[1] + 2.0)\n" *
+             "                rn = rn + (un - u[i]) * (un - u[i])\n                u[i] = un\n            end\n        end\n    end\n"
+    solve2 = "    rm = 1.0\n    for k2 = 1:maxit\n        if rm > tol\n            rm = 0.0\n            for j = 2:n + 1\n                pn = (g[j] + p[j - 1] + p[j + 1]) / 2.0\n" *
+             "                rm = rm + (pn - p[j]) * (pn - p[j])\n                p[j] = pn\n            end\n        end\n    end\n"
+    rhs = "    for i2 = 2:n + 1\n        g[i2] = u[i2 + 1] - u[i2 - 1] + p[i2] * u[i2]\n    end\n"
+    deep = "    rn = 1.0\n    for k1 = 1:maxit\n        if rn > tol\n            rn = 0.0\n            for l = 1:nl\n                for s = 1:ns\n                    for i = 2:n + 1\n" *
+           "                        un = (f[i] + u[i - 1] + u[i + 1]) / (a[1] + 2.0)\n                        rn = rn + (un - u[i]) * (un - u[i])\n                        u[i] = un\n" *
+           "                    end\n                end\n            end\n        end\n    end\n"
+    deep5 = "    rn = 1.0\n    for k1 = 1:maxit\n        if rn > tol\n            rn = 0.0\n            for l = 1:2\n                for s = 1:2\n                    for c = 1:2\n                        for e = 1:2\n                            for i = 2:n + 1\n" *
+            "                                un = (f[i] + u[i - 1] + u[i + 1]) / (a[1] + 2.0)\n                                rn = rn + (un - u[i]) * (un - u[i])\n                                u[i] = un\n" *
+            "                            end\n                        end\n                    end\n                end\n            end\n        end\n    end\n"
+    fn(name, args, body) = "function $name($args)\n$body    return nothing\nend\n"
+    return Any[("monolithic", fn("monolithic", "a, f, u, p, g, tol, n, maxit", solve1 * rhs * solve2), "before a solve loop overwrites it"),
+               ("part_solve1", fn("part_solve1", "a, f, u, tol, n, maxit", solve1), ""),
+               ("part_solve2", fn("part_solve2", "g, p, tol, n, maxit", solve2), ""),
+               ("part_rhs", fn("part_rhs", "u, p, g, n", rhs), "no counted-guard loop"),
+               ("deep_nest", fn("deep_nest", "a, f, u, tol, n, nl, ns, maxit", deep), ""),
+               ("deep_nest5", fn("deep_nest5", "a, f, u, tol, n, maxit", deep5), "deeper than 4")]
+end
+
+function fpv_repro_checks(say)
+    for (nm, src, frag) in fpv_repro_kernels()
+        pr = Meta.parse(src); k = STADE.parse_kernel(pr)
+        f = STADE.agen_fp_detect(pr, k.sig.kinds)
+        r = fpv_logged(() -> STADE.stade_adjoint(pr; keep_push_pop = false))
+        if nm in ("part_solve1", "part_solve2", "deep_nest")
+            say(length(f) == 1 && isempty(STADE.agen_fp_refusal(f[1])), "repro $nm: one solve loop, no refusal reason (got $(length(f)) loops)")
+            say(fpv_has_fp_info(r.value) && occursin("takes the fixed-point reverse", r.log), "repro $nm: the fixed-point reverse (got: $(first(r.log, 140)))")
+            if nm == "deep_nest"
+                pins = Dict(:n => 6, :maxit => 800, :nl => 2, :ns => 2)
+                fpv_case_checks(say, nm, reg -> fpv_run_expr(pr, pins, Dict(:tol => 1e-30), 8, v -> (v[:a] .= 1.0), reg; fd = reg === :converged), false)
+            end
+        elseif nm == "part_rhs"
+            say(isempty(f), "repro $nm: no counted-guard loop is detected (got $(length(f)))")
+            say(!fpv_has_fp_info(r.value) && isempty(r.log), "repro $nm: the unrolled reverse and no log line (got: $(first(r.log, 140)))")
+        else
+            why = vcat(String[], [STADE.agen_fp_refusal(d) for d in f]...)
+            say(any(w -> occursin(frag, w), why), "repro $nm: the rule refuses with `$frag` (got: $(isempty(why) ? "accepted" : join(why, " | ")))")
+            say(!fpv_has_fp_info(r.value) && occursin("keeps its unrolled reverse", r.log) && occursin(frag, r.log), "repro $nm: the unrolled reverse and the log gives the reason (got: $(first(r.log, 160)))")
+        end
+    end
+    return nothing
+end
+
+# A loop bound that the solve body assigns (`m = n`, `for i = 2:m + 1`, `m = m - 1`) is refused: the generated initstacks of the one-slot tape cut the tier-B prefix tables to one
+# entry and wrote one entry per iteration (BoundsError at run time). The bound assigned before the solve loop, or in a loop that encloses it, is the accepted form.
+function fpv_bound_kernels()
+    upd = "un = (f[i] + u[i - 1] + u[i + 1]) / (a[1] + 2.0)\n                rn = rn + (un - u[i]) * (un - u[i])\n                u[i] = un"
+    solve(inner) = "    rn = 1.0\n    for k1 = 1:maxit\n        if rn > tol\n            rn = 0.0\n$inner\n        end\n    end\n"
+    fn(name, args, body) = "function $name($args)\n$body    return nothing\nend\n"
+    solve2 = "    rm = 1.0\n    for k2 = 1:maxit\n        if rm > tol\n            rm = 0.0\n            m = n\n            for l = 1:nl\n                for j = 2:m + 1\n" *
+             "                    pn = (g[j] + p[j - 1] + p[j + 1]) / 2.0\n                    rm = rm + (pn - p[j]) * (pn - p[j])\n                    p[j] = pn\n                end\n                m = m - 1\n            end\n        end\n    end\n"
+    return Any[("bd_reassigned", fn("bd_reassigned", "a, f, u, tol, n, nl, maxit", solve("m = n\nfor l = 1:nl\nfor i = 2:m + 1\n$upd\nend\nm = m - 1\nend")), false),
+               ("bd_halved", fn("bd_halved", "a, f, u, tol, n, nl, maxit", solve("m = n\nfor l = 1:nl\nfor i = 2:m + 1\n$upd\nend\nm = div(m, 2)\nend")), false),
+               ("bd_past_zero", fn("bd_past_zero", "a, f, u, tol, n, nl, maxit", solve("m = n\nfor l = 1:nl\nfor i = 2:m + 1\n$upd\nend\nm = m - 5\nend")), false),
+               ("bd_assigned_once", fn("bd_assigned_once", "a, f, u, tol, n, nl, maxit", solve("m = n + 0\nfor l = 1:nl\nfor i = 2:m + 1\n$upd\nend\nend")), false),
+               ("bd_second_solve", fn("bd_second_solve", "a, f, u, p, g, tol, n, nl, maxit", solve("for i = 2:n + 1\n$upd\nend") * solve2), false),
+               ("bd_before_solve", fn("bd_before_solve", "a, f, u, tol, n, maxit", "    m = n\n" * solve("for i = 2:m + 1\n$upd\nend")), true),
+               ("bd_enclosing", fn("bd_enclosing", "a, f, u, tol, n, nt, maxit", "    for t = 1:nt\n        m = n - t\n" * replace(solve("for i = 2:m + 1\n$upd\nend"), "\n" => "\n    ") * "    end\n"), true)]
+end
+
+function fpv_bound_checks(say, verbose)
+    for (nm, src, ok) in fpv_bound_kernels()
+        pr = Meta.parse(src); k = STADE.parse_kernel(pr)
+        f = STADE.agen_fp_detect(pr, k.sig.kinds)
+        why = vcat(String[], [STADE.agen_fp_refusal(d) for d in f]...)
+        r = fpv_logged(() -> STADE.stade_adjoint(pr; keep_push_pop = false))
+        if ok
+            say(!isempty(f) && isempty(why) && fpv_has_fp_info(r.value), "bound $nm: the fixed-point reverse (got: $(isempty(why) ? "accepted" : join(why, " | ")))")
+            args = Set(k.sig.args)
+            pins = Dict(kk => v for (kk, v) in Dict(:n => 6, :maxit => 800, :nt => 2) if kk in args)
+            fpv_case_checks(say, nm, reg -> fpv_run_expr(pr, pins, Dict(:tol => 1e-30), 8, v -> (v[:a] .= 1.0), reg; fd = reg === :converged), verbose)
+        else
+            say(any(w -> occursin("a loop bound is assigned inside the body", w), why), "bound $nm: the rule refuses with `a loop bound is assigned inside the body` (got: $(isempty(why) ? "accepted" : join(why, " | ")))")
+            say(!fpv_has_fp_info(r.value) && occursin("keeps its unrolled reverse", r.log) && occursin("a loop bound is assigned inside the body", r.log), "bound $nm: the unrolled reverse and the log gives the reason (got: $(first(r.log, 140)))")
+        end
+    end
+    return nothing
+end
+
 function fpv_unit_checks(say)
     root = @__DIR__
     fpv_converged_unit_checks(say)
@@ -317,10 +409,10 @@ function fpv_unit_checks(say)
         say(length(f) == 1 && f[1].arrays == ar && f[1].scalars == sc && f[1].hi === :maxit && f[1].rn === :rn && f[1].tol === :tol, "$nm: detected state arrays=$ar scalars=$sc (got $(isempty(f) ? "none" : (f[1].arrays, f[1].scalars)))")
     end
     # the whitelist rule: every detected loop of the corpora, accepted or refused with a reason
-    verdicts = (("fp-corpus", "fp_newton_sqrt", ""), ("fp-corpus", "fp_scalar_cos", ""), ("fp-corpus", "fp_array_tanh", ""), ("fp-corpus", "fp_gauss_seidel", ""), ("fp-corpus", "fp_mixed_state", ""),
+    verdicts = (("fp-corpus", "fp_newton_sqrt", ""), ("fp-corpus", "fp_scalar_cos", ""), ("fp-corpus", "fp_array_tanh", ""), ("fp-corpus", "fp_gauss_seidel", ""), ("fp-corpus", "fp_gs_levels3", ""), ("fp-corpus", "fp_gs_levels4", ""), ("fp-corpus", "fp_mixed_state", ""),
                 ("counted-corpus", "phc_jacobi2d", ""), ("counted-corpus", "phc_gs1d", ""), ("host-box-corpus", "hb_gs1d", ""), ("inactive-read-corpus", "ir_mg2d_solve_3", ""),
                 ("counted-corpus", "phc_cg_laplace2d", "divides by a value computed from a reduction"), ("counted-corpus", "phc_power_iter", "divides by a value computed from a reduction"),
-                ("counted-corpus", "phc_mg_solve", "holds an if"), ("counted-corpus", "phc_mg_solve", "deeper than 2"), ("inactive-read-corpus", "ur_norm", "tolerance is a literal"))
+                ("counted-corpus", "phc_mg_solve", "holds an if"), ("counted-corpus", "phc_mg_solve", "a loop bound is assigned inside the body"), ("inactive-read-corpus", "ur_norm", "tolerance is a literal"))
     for (dir, nm, frag) in verdicts
         primal = STADE.io_read_corpus_entry(joinpath(root, dir, nm * ".jl")); k = STADE.parse_kernel(primal)
         f = STADE.agen_fp_detect(primal, k.sig.kinds)
@@ -395,7 +487,8 @@ fpv_shape_cases() = Any[(:scalar, :none), (:scalar, :loop1), (:scalar, :loop2), 
                         (:buf, :none), (:buf, :read_top), (:buf, :loop1), (:buf, :tdep_first), (:buf, :read_before), (:buf, :two_loops),
                         (:buf, :cover), (:buf, :cover_partial), (:buf, :cover_acc), (:buf, :cover_post), (:buf, :cover_postacc), (:buf, :cover_two), (:buf, :cover_if),
                         (:buf, :cover_ifpre), (:buf, :cover_cond), (:buf, :cover_loop2_inner), (:buf, :cover_loop2_outer),
-                        (:mid, :none), (:mid, :cover), (:mid, :cover_post)]
+                        (:mid, :none), (:mid, :cover), (:mid, :cover_post),
+                        (:arr3, :none), (:arr3, :loop1), (:arr3, :ifbranch), (:arr3, :loop2), (:arr3v, :none), (:arr3v, :loop2), (:arr4, :none), (:arr4, :loop1), (:arr4, :ifbranch)]
 
 # the shapes the host path takes and the GPU ingest cannot: a loop bound assigned in the iteration gives tier-B tables read by an inline index (`prefix_x[t]`), which
 # cgen_ingest does not parse (not specific to the fixed-point path)
@@ -415,7 +508,7 @@ fpv_expect_converged() = Dict{String,Bool}(
 function fpv_shape_params(body, nest)
     primal = fps_kernel(body, nest)
     args = Set(STADE.parse_kernel(primal).sig.args)
-    pins = Dict(k => v for (k, v) in (body === :scalar ? Dict(:maxit => 500, :maxq => 500, :nt => 3, :ns => 2) : Dict(:n => 6, :maxit => 800, :maxq => 800, :nt => 3, :ns => 2)) if k in args)
+    pins = Dict(k => v for (k, v) in (body === :scalar ? Dict(:maxit => 500, :maxq => 500, :nt => 3, :ns => 2) : Dict(:n => 6, :maxit => 800, :maxq => 800, :nt => 3, :ns => 2, :nl => 2)) if k in args)
     floats = Dict(k => v for (k, v) in (body === :scalar ? Dict(:c => 0.6, :tol => 1e-30) : Dict(:c => 0.3, :tol => 1e-30)) if k in args)
     prep = :pa in args ? (v -> (v[:pa] .= [iseven(i) ? 0.2 : 0.9 for i in eachindex(v[:pa])])) : nothing
     return (primal = primal, pins = pins, floats = floats, gs = body === :scalar ? 4 : 8, prep = prep)
@@ -452,6 +545,8 @@ function validate_fixedpoint(; verbose = true, only = String[], sabotage = false
     say(ok, msg) = (checks += 1; ok || (bad += 1; verbose && println("NOT OK ", msg)))
     fpv_unit_checks(say)
     fpv_dispatch_checks(say)
+    fpv_repro_checks(say)
+    fpv_bound_checks(say, verbose)
     for (dir, name, pins, floats, gs, prep) in fpv_cases()
         isempty(only) || name in only || continue
         fpv_case_checks(say, name, reg -> fpv_run(dir, name, pins, floats, gs, prep, reg; fd = reg === :converged), verbose)
@@ -509,7 +604,10 @@ function validate_fixedpoint(; verbose = true, only = String[], sabotage = false
             ("a division by a reduction is not a reason", "    f.div_by_reduction && push!(why,", "    false && push!(why,", ["fp_scalar_cos"]),
             ("an if in the body is not a reason", "    f.inner_if && push!(why,", "    false && push!(why,", ["fp_scalar_cos"]),
             ("a literal tolerance is not a reason", "    f.literal_tol && push!(why,", "    false && push!(why,", ["fp_scalar_cos"]),
-            ("deep nesting is not a reason", "    f.depth > 2 && push!(why,", "    f.depth > 99 && push!(why,", ["fp_scalar_cos"]),
+            ("deep nesting is not a reason", "    f.depth > 4 && push!(why,", "    f.depth > 99 && push!(why,", ["fp_scalar_cos"]),
+            ("the entry-value rule is not a reason", "    isempty(det.stale) || push!(why, ", "    true || push!(why, ", ["fp_scalar_cos"]),
+            ("a nest of depth 5 is accepted", "    f.depth > 4 && push!(why,", "    f.depth > 5 && push!(why,", ["fp_scalar_cos"]),
+            ("an assigned loop bound is not a reason", "    f.bound_assigned && push!(why,", "    false && push!(why,", ["fp_scalar_cos"]),
             ("every call is validated", "agen_fp_validated_calls() = Set{Symbol}([:div, :mod, :sin, :cos, :tanh])", "agen_fp_validated_calls() = Set{Symbol}([:div, :mod, :sin, :cos, :tanh, :sqrt, :abs])", ["fp_scalar_cos"]),
             ("a scalar assigned from a reduction is not one", "        isempty(intersect(rsyms, red)) || push!(red, e.args[1])\n", "", ["fp_scalar_cos"]),
             ("stade_adjoint does not choose the fixed-point reverse", "    fp === nothing || return fp\n", "    fp === nothing || nothing\n", ["fp_scalar_cos"]),

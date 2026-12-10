@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "sabotage_run.jl"))
 # ==================== validate_cublas_batched.jl =====================
-# Checks the opt-in route STADE_CUBLAS_BATCHED=1 (v0.6.63): a batched forward product (the heads of an attention) runs as one cublasDgemmStridedBatched call that writes the sums into a scratch
+# Checks the opt-in route STADE_CUBLAS_BATCHED=1 (v0.6.63): a batched forward product (the heads of an attention) runs as one strided-batched cuBLAS call (cublasDgemmStridedBatched, or cublasSgemmStridedBatched under precision = Float32; another precision keeps the tiled kernel) that writes the sums into a scratch
 # array, and the plain kernel reads them. With STADE_KEEP_FORWARD=1 the adjoint stage that computes the same product again reads the scratch array of the forward call.
 #
 #   julia validate_cublas_batched.jl           units, sabotage
@@ -121,6 +121,34 @@ function kb_unit_checks()
     check(kb_text(off) == kb_text(d), "keywords false win over both variables set to 1: the default plan")
     plan_cuda = STADE.stade_cuda(Meta.parse(c.src); warp_atomics = false, shared_private = false, split_reduce = 0, contraction = 1, cublas = 1, cublas_batched = true, keep_forward = true)
     check(STADE.io_expr_to_source(plan_cuda.host) == kb_text(k), "stade_cuda passes both keywords on")
+    # the precision: the routine of the call is the one of the precision of the script. The routine that a run calls is logged by the shim.
+    nrun(r, name) = count(==(name), r.launched)
+    pre(pr, keep) = withenv("STADE_CUBLAS_BATCHED" => nothing, "STADE_KEEP_FORWARD" => nothing) do
+        cub_run(c.src, c.entry, c.args, 1; extra = (cublas_batched = true, keep_forward = keep, precision = pr))
+    end
+    # Float32: the scratch array holds Float32 values, so the outputs agree with the plan without the batched route to the rounding of Float32 (1e-5), not to 1e-12
+    for keep in (false, true)
+        r64 = pre(Float64, keep); r32 = pre(Float32, keep)
+        t64 = kb_text(r64); t32 = kb_text(r32)
+        check(nrun(r64, "cublas_gemm_batched!") >= 2 && nrun(r64, "cublas_sgemm_batched!") == 0 && occursin("cublasDgemmStridedBatched", t64) && !occursin("cublasSgemmStridedBatched", t64),
+              "precision Float64, keep = $keep: the Float64 routine only ($(nrun(r64, "cublas_gemm_batched!")) calls)")
+        z32 = withenv("STADE_CUBLAS_BATCHED" => nothing, "STADE_KEEP_FORWARD" => nothing) do
+            cub_run(c.src, c.entry, c.args, 1; extra = (cublas_batched = false, keep_forward = keep, precision = Float32))
+        end
+        e32 = con_relerr(r32, z32)
+        check(nrun(r32, "cublas_sgemm_batched!") >= 2 && nrun(r32, "cublas_gemm_batched!") == 0 && occursin("cublasSgemmStridedBatched", t32) && !occursin("cublasDgemmStridedBatched", t32) && occursin("1.0f0", t32) && isempty(r32.conflicts) && e32 <= 1e-5 && nrun(z32, "cublas_sgemm_batched!") == 0,
+              "precision Float32, keep = $keep: the Float32 routine only ($(nrun(r32, "cublas_sgemm_batched!")) calls), Float32 factors, no conflicts, error against the plan without the batched route $(round(e32, sigdigits = 3))")
+    end
+    # the Float32 batched plan has the calls of the Float64 plan, one for one
+    check(nrun(pre(Float32, true), "cublas_sgemm_batched!") == nrun(pre(Float64, true), "cublas_gemm_batched!") && nrun(pre(Float32, false), "cublas_sgemm_batched!") == nrun(pre(Float64, false), "cublas_gemm_batched!"),
+          "Float32 and Float64 plans have the same number of batched calls, with and without the keep route")
+    # a precision without a batched routine keeps the tiled kernel: no batched call, the text of the plan without the batched route
+    h16 = pre(Float16, false)
+    p16 = withenv("STADE_CUBLAS_BATCHED" => nothing, "STADE_KEEP_FORWARD" => nothing) do
+        cub_run(c.src, c.entry, c.args, 1; extra = (cublas_batched = false, keep_forward = false, precision = Float16))
+    end
+    check(nrun(h16, "cublas_gemm_batched!") + nrun(h16, "cublas_sgemm_batched!") == 0 && !occursin("StridedBatched", kb_text(h16)) && kb_text(h16) == kb_text(p16),
+          "precision Float16: no batched call, the plan of the run without the batched route")
     # other sizes: the head width, the head count and the length of the sequence
     for (tt, nh, dh) in ((33, 3, 8), (17, 4, 5), (40, 2, 16))
         c2 = kb_case(2; tt, nh, dh)
@@ -142,12 +170,18 @@ function validate_cublas_batched(; phases = (:units, :sabotage), slice = 1:typem
         check(ok, msg) = (println(rpad(ok ? "ok" : "FAIL", 6), msg); ok || (bad += 1))
         text = read(joinpath(abspath(joinpath(@__DIR__, "..")), "src", "STADE.jl"), String)
         cases = [
-            ("the batched plan runs without its variable", "return batched ? cgen_cublas_batched_plan(d, scratch, minwork; beta) : nothing", "return cgen_cublas_batched_plan(d, scratch, minwork; beta)"),
-            ("stade_gpu does not pass cublas_batched on", "cublas = Int(cublas), keep_forward, cublas_batched))", "cublas = Int(cublas), keep_forward))"),
-            ("stade_gpu does not pass keep_forward on", "cublas = Int(cublas), keep_forward, cublas_batched))", "cublas = Int(cublas), cublas_batched))"),
-            ("the adjoint stage ignores cublas_batched", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched)", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork)"),
-            ("the forward plan ignores cublas_batched", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched)", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0)"),
-            ("stade_cuda does not pass the keywords on", "keep_forward, cublas_batched, skip_empty, row_block, col_block, serial_loops, glue_kernels)\nstade_amdgpu(", "skip_empty, row_block, col_block, serial_loops, glue_kernels)\nstade_amdgpu("),
+            ("the batched plan runs without its variable", "return batched ? cgen_cublas_batched_plan(d, scratch, minwork; beta, prec) : nothing", "return cgen_cublas_batched_plan(d, scratch, minwork; beta, prec)"),
+            ("stade_gpu does not pass cublas_batched on", "keep_forward, cublas_batched, conv_gather = conv_gather && p === Float64, prec = p))", "keep_forward, conv_gather = conv_gather && p === Float64, prec = p))"),
+            ("stade_gpu does not pass keep_forward on", "keep_forward, cublas_batched, conv_gather = conv_gather && p === Float64, prec = p))", "cublas_batched, conv_gather = conv_gather && p === Float64, prec = p))"),
+            ("the adjoint stage ignores cublas_batched", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched, prec)", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; prec)"),
+            ("the forward plan ignores cublas_batched", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched, prec)", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, prec)"),
+            ("stade_cuda does not pass the keywords on", r"(stade_gpu\(expr, cgen_backend_cuda\(\); [^\n]*?)keep_forward, cublas_batched, ", s"\\1"),
+            ("the Float32 plan calls the Float64 routine", "prec === Float32 ? :cublasSgemmStridedBatched : nothing", "prec === Float32 ? :cublasDgemmStridedBatched : nothing"),
+            ("a precision without a batched routine gets the Float64 routine", "prec === Float32 ? :cublasSgemmStridedBatched : nothing", "prec === Float32 ? :cublasSgemmStridedBatched : :cublasDgemmStridedBatched"),
+            ("stade_gpu does not pass the precision on", "conv_gather = conv_gather && p === Float64, prec = p))", "conv_gather = conv_gather && p === Float64))"),
+            ("the forward plan does not pass the precision on", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched, prec)", "cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched)"),
+            ("the adjoint stage does not pass the precision on", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched, prec)", "cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched)"),
+            ("the second adjoint stage does not pass the precision on", "cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched, prec) : nothing", "cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched) : nothing"),
             ("the stride between two matrices of the second operand is zero", "ob = cgen_cublas_operand_batched(d.B.arr, fb.off, K, N, fb.co[1], fb.co[2], fb.co[3], nb)", "ob = cgen_cublas_operand_batched(d.B.arr, fb.off, K, N, fb.co[1], fb.co[2], 0, nb)"),
             ("the stride between two matrices of the output is zero", "oc = swap ? cgen_cublas_operand_batched(scratch, fc.off, N, M, fc.co[2], fc.co[1], fc.co[3], nb; len = lenC) :", "oc = swap ? cgen_cublas_operand_batched(scratch, fc.off, N, M, fc.co[2], fc.co[1], 0, nb; len = lenC) :"),
             ("the head column of a product over the whole width is not mapped to its head", "idxB = headcol ? subcv(d.B.idx) : d.B.idx", "idxB = d.B.idx"),

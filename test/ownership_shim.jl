@@ -365,8 +365,16 @@ end
 const CUBLAS_OP_N = 0
 const CUBLAS_OP_T = 1
 handle() = :handle
+# The Float64 routine is logged as cublas_gemm_batched!, the Float32 routine as cublas_sgemm_batched!, so that a test sees which routine a plan calls.
 function cublasDgemmStridedBatched(h, ta, tb, m, n, k, alpha, A::TPtr, lda, sA, B::TPtr, ldb, sB, beta, C::TPtr, ldc, sC, batch)
     push!(LAUNCHED, "cublas_gemm_batched!")
+    return gemm_batched_host!(ta, tb, m, n, k, alpha, A, lda, sA, B, ldb, sB, beta, C, ldc, sC, batch)
+end
+function cublasSgemmStridedBatched(h, ta, tb, m, n, k, alpha, A::TPtr, lda, sA, B::TPtr, ldb, sB, beta, C::TPtr, ldc, sC, batch)
+    push!(LAUNCHED, "cublas_sgemm_batched!")
+    return gemm_batched_host!(ta, tb, m, n, k, alpha, A, lda, sA, B, ldb, sB, beta, C, ldc, sC, batch)
+end
+function gemm_batched_host!(ta, tb, m, n, k, alpha, A::TPtr, lda, sA, B::TPtr, ldb, sB, beta, C::TPtr, ldc, sC, batch)
     for b in 0:batch - 1, j in 1:n, i in 1:m
         s = 0.0
         for l in 1:k

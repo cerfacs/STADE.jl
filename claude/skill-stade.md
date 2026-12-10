@@ -240,6 +240,28 @@ add `export PATH="/home/claude/julia-1.10.11/bin:$PATH"` first.
     Write `return nothing` anyway: it documents, in the code itself,
     that the kernel's output lives in its arguments.
 
+15. **Do not start a variable name with `__`, and do not name a float
+    variable like the shadow of another.** STADE builds names that start
+    with `__` (`__cse_0`, `__icse_0`, `__oldb_0`, ...) and names that are
+    a primal name plus `b`, `d` or `bd` (`w` has the shadows `wb`, `wd`
+    and `wbd`). A source variable with one of these names is mistaken for
+    a STADE name. STADE refuses both at parse time with a message that
+    names the variable. Before v0.9.0 the first case gave a wrong
+    derivative without a message.
+
+    To differentiate STADE output again (for example the tangent of a
+    tangent), do not rename by hand. Run `stade_freeze_names(expr, tag)`
+    on the output first. The tag ends in a digit.
+
+    ```julia
+    # not allowed: `wd` is the shadow name of `w`, `__t` starts with `__`
+    wd = w[i] * 2.0
+    __t = x[i]
+    # do this instead:
+    w2 = w[i] * 2.0
+    t = x[i]
+    ```
+
 ## Worked examples
 
 **Naming and type-annotation freedom.** The interior loop below is
@@ -465,3 +487,5 @@ that fails before you share it:
       algorithm
 - [ ] The function ends with an explicit `return nothing` as its last
       line, not left implicit and not shortened to a bare `nothing`
+- [ ] No variable name starts with `__`, and no float variable is named
+      like the shadow (primal name plus `b`, `d` or `bd`) of another

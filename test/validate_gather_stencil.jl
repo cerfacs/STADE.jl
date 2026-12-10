@@ -775,8 +775,8 @@ function validate_gather_stencil(dir::String = joinpath(@__DIR__, "val-corpus");
             ("fold: the lower guard is dropped", "outer = (kind = :if, cond = Expr(:call, :>=, G.var, amin), then = NamedTuple[inner], els = NamedTuple[])", "outer = (kind = :if, cond = Expr(:call, :>=, 1, 0), then = NamedTuple[inner], els = NamedTuple[])"),
             ("fold: the zeroing runs after the gather's own write", "return merge(G, (body = vcat(NamedTuple[outer], G.body),))", "return merge(G, (body = vcat(G.body, NamedTuple[outer]),))"),
             ("fold: temporaries nobody reads are kept", "        if s.lhs isa Symbol && !(s.lhs in live)\n            continue\n        end\n", ""),
-            ("fold: level 1 folds too", "        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0)),)))\n", "        (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0)),)))\n"),
-            ("fold: level 2 does not fold", "        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0)),)))\n", "        false && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0)),)))\n"),
+            ("fold: level 1 folds too", "        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0), ctx),)))\n", "        (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0), ctx),)))\n"),
+            ("fold: level 2 does not fold", "        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0), ctx),)))\n", "        false && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0), ctx),)))\n"),
         ]
         mktempdir() do tmp
             for (label, old, new) in cases[intersect(eachindex(cases), slice)]
@@ -785,6 +785,8 @@ function validate_gather_stencil(dir::String = joinpath(@__DIR__, "val-corpus");
                     check(false, "sabotage \"$label\": anchor found $n times")
                     continue
                 end
+                # SAB_ANCHORS_ONLY=1 checks that every anchor is found exactly once and runs no case
+                get(ENV, "SAB_ANCHORS_ONLY", "") == "1" && (check(true, "anchor \"$label\": found once"); continue)
                 path = joinpath(tmp, "STADE_sab.jl")
                 write(path, replace(text, old => new; count = 1))
                 script = """

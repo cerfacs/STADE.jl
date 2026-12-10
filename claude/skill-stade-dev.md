@@ -538,6 +538,26 @@ gather's (constant affine difference) and the gather touches the zeroed arrays o
 variable. `test/validate_gather_stencil.jl` sabotage-tests each condition; the scalar rename
 `_z<tag>` is redundant with the escape test and cannot be sabotage-tested.
 
+Level 6 (opt-in, `gather_stencil = 6`; `true` is 5) is the **framed gather** (`cgen_gather_framed_loop`): the loop runs over the interior cells of a
+flat grid that has a frame (`p = o + j * ld + i + 1`, plus `k * ld2` in 3D, run-time `o` and `ld`), and the
+adjoint adds to `p` plus whole rows, planes and columns. A thread owns memory element `q`, decodes its digits
+(`mod`/`div` by `ld`) and tests per offset that the sending cell lies in the box. The proof that carries it is the
+digit window: `ld >= E + (dmax - dmin)` for each coordinate, shown on the outer definitions with `cgen_gather_ge`;
+without it two cells decode to one `q`. A loop that does not prove it comes back unchanged. The residual loop is
+renamed `__gr_<tag>`; the zero-fold of a framed residual goes through `ctx.recs` and `ctx.folds` (the cells and the
+one cell-index polynomial of the residual, against the gather loop it joins) and
+needs: the same loop length and coordinate forms, the same cell-index polynomial, the cell inside the digit windows
+and inside the thread range, no other thread reading an array the residual writes, and no scalar of the residual
+read later. The carry fold takes it through the same function. Transfer loops (restriction, prolongation) stay
+scatters: their indices are not polynomials of the coordinates. `STADE_GATHER_FRAMED_FOLD=0` keeps the residual
+apart. A fold gives the cell-index scalar of the residual the address of the thread (`q` plus a constant): any other
+form (a `mod`/`div` chain) makes the device gate see two indices of one array and leaves the loop on the HOST, where it
+runs one scalar device read at a time (v0.8.38; the multigrid adjoint then took 60 s a call). Measure the property: the
+offload phase of `test/validate_gather_framed.jl` counts framed gather loops left on the host, on the CUDA file of the
+benchmark kit. `test/validate_gather_framed.jl` (units against the original on the host, the corpus through the oracles
+with the rewrite applied, offload, sabotage of every guard) and the corpus kernels `framed_jacobi2d` and `framed_jacobi3d`.
+V100: the multigrid adjoint gains 1.6 to 4.3 % at n2047 and loses at n511 and n1023, so level 6 is not the default.
+
 `coarsen = K` (CUDA, opt-in) emits a second kernel `<name>_c!` beside the plain one, in which a
 thread runs K iterations 32 apart and sums the atomic adds of the copies in registers when their
 addresses agree (thread-invariant, or a division of the thread index by a divisor above 32); the host

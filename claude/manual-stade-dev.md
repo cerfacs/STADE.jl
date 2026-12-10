@@ -272,7 +272,7 @@ stade_tangent_file(in_path, out_path; keep_push_pop=true, fuse_ii_loops=false)
 stade_adjoint_file(in_path, out_path; keep_push_pop=true, fuse_ii_loops=false)
 stade_hvp_file(in_path, out_path;     keep_push_pop=true, fuse_ii_loops=false)
 
-stade_cuda_file(in_path, out_path;   precision=nothing, reduction_threshold=32768, warp_atomics=true, sync_free_reduce=true, reduce_block=true, hoist_atomics=true, gather_stencil=2, shared_private=true, coarsen=1, coarsen_min=256, coarsen_fill=65536, coarsen_occ=0.6, inbounds=true, dead_scalars=true, split_reduce=16, split_min_inner=256, split_max_out=32768, fresh_gradient=false, fresh_check=false)
+stade_cuda_file(in_path, out_path;   precision=nothing, reduction_threshold=32768, warp_atomics=true, sync_free_reduce=true, reduce_block=true, hoist_atomics=true, gather_stencil=true, shared_private=true, coarsen=1, coarsen_min=256, coarsen_fill=65536, coarsen_occ=0.6, inbounds=true, dead_scalars=true, split_reduce=16, split_min_inner=256, split_max_out=32768, fresh_gradient=false, fresh_check=false)
 stade_amdgpu_file(in_path, out_path; precision=nothing, reduction_threshold=32768)
 stade_metal_file(in_path, out_path;  precision=nothing, reduction_threshold=32768)
 stade_jacc_file(in_path, out_path;   precision=nothing, reduction_threshold=32768, hoist_atomics=true, gather_stencil=true, inbounds=true, dead_scalars=true, merge_accum=true, split_reduce=16, split_fallback=8, split_min_inner=256, split_max_out=32768, split_coalesce=true, warp_atomics=true, jacc_async=false)
@@ -287,6 +287,12 @@ third without a strong argument. Both flags are explained in Part IV.
 `stade_adjoint` alone also takes `primal_outputs::Bool = true` (v0.4.57), a
 deliberate exception: it changes which outputs the adjoint produces, not how
 it differentiates.
+
+Two further public functions are not differentiation entry points and take
+no flag: `stade_freeze_names(expr, tag)` and
+`stade_freeze_names_file(in_path, out_path, tag)`. They rename the names of
+STADE output so that the output can go back into STADE (see "Name guards"
+in IV.3).
 
 ## II.4 The pipeline
 
@@ -793,7 +799,15 @@ The **root kernel** is the one no other kernel calls. That is the kernel
 the public API differentiates.
 
 Local variables of a callee are renamed per call site by
-`inl_rename_map`, so two call sites cannot collide. After this stage, a
+`inl_rename_map`, so two call sites cannot collide. The new name is the old
+name, `_`, the callee name, `_c` and the call-site number. `inl_inline_body`
+carries a `taken` set: every name of the caller and every name an earlier
+call site produced. A new name that is taken gets one more `_`. Before v0.9.0
+there was no such set: a caller variable named like a renamed local was
+overwritten by the callee, the inlined kernel computed something else than the
+source, and no oracle noticed, because every oracle checks the inlined kernel.
+A name that is not taken is not changed, so the output of every kernel
+without a clash is the same as before. After this stage, a
 multi-kernel corpus looks exactly like a single flat kernel, and no later
 stage needs to know that calls ever existed.
 
@@ -817,6 +831,62 @@ whether to look for it.
 `parse_infer_indep_dep` derives independents and dependents. They are
 every float-kinded argument, and nothing else. Never add a public flag
 that asks a caller for them.
+
+### Name guards (v0.9.0)
+
+STADE builds names, and a name that the user wrote can be equal to one of
+them. Three mechanisms cover this.
+
+**Shadow names.** The shadow of a float variable `v` is `v` plus `b`, `d`
+or `bd`. `parse_check_shadow_names` runs inside `parse_kernel`. It refuses a
+float variable whose name is the shadow of another float variable. The
+message names both variables. The shadow suffix rule is a frozen data shape:
+the guard refuses the clash and never renames.
+
+**Reserved names.** STADE builds names that start with `__`: `__cse_N`,
+`__icse_N`, `__hcse_N`, `__ihcse_N`, `__oldb_N`, `__bnd_N`, `__inl_...`, and
+the GPU names (`__tid`, `__jacc_i`, `__ct_*` and others). Each generator
+numbers its names from 0, and the common-subexpression pass finds its
+own temporaries by prefix (`emit_cse_is_temp`, `emit_cse_prune`,
+`emit_cse_renumber`, `hvp_register_temp_shadows!`). A source variable with
+such a name is taken for a temporary. Measured before the guard: `__cse_0`
+and `__oldb_0` gave a wrong derivative with no message, and `__icse_0`,
+`__hcse_0` and `__ihcse_0` gave an undefined-variable error at run time.
+`parse_check_reserved_names(expr)` refuses every name that starts with `__`.
+The one exception is the exact form `__inl_<callee>_<site>_<i>` that the
+inliner builds, because the `_file` functions inline first and pass the
+inlined kernel on. The rule is one prefix, not a list, so a new family needs
+no change.
+
+The check is **not** in `parse_kernel`. The GPU stages and the validators read
+STADE's own output through `parse_kernel`, and that output holds these names
+by construction. The check runs on the kernel as the caller wrote it, at the
+entry of `stade_tangent`, `stade_adjoint`, `stade_hvp`, and at the two
+internal sinks that the validators use (`agen_adjoint_unrolled`,
+`agen_hvp_unrolled`) and in `val_generate_baseline`. A new generator entry
+that takes a source kernel must call it.
+
+**Feeding STADE output back in.** The output of one pass holds both kinds of
+clash: temporaries from the first pass, and shadow names (`b1` and `b1d`).
+`stade_freeze_names(expr, tag)` renames exactly those names. A renamed name is
+the old name without its leading `_`, then `_` and the tag: `__cse_0` becomes
+`cse_0_p1` and `b1d` becomes `b1d_p1` for the tag `p1`. The tag must end in a
+digit, so that no new name can be the shadow of another. Arguments are
+renamed and keep their position. The function name is not renamed. A kernel
+without a clash comes back unchanged. The function returns the new function
+and the map from old names to new names. Use a new tag for each pass.
+
+```julia
+t1  = stade_tangent(primal)
+fr  = stade_freeze_names(t1, "p1")      # fr.expr, fr.renames
+t2  = stade_tangent(fr.expr)            # u_xx from u_x
+```
+
+Tests: `test/validate_reserved_names.jl` (the guard and the inliner),
+`test/validate_freeze_names.jl` (the helper), `test/validate_nested_names.jl`
+(a tangent of a tangent against finite differences, and the four oracles on
+both frozen kernels). Each has sabotage cases. The nested test reproduces the
+old failure when the freeze is sabotaged: u_xx is wrong by a factor of one.
 
 ## IV.4 `shape_*` — kind inference
 
@@ -1273,7 +1343,7 @@ Tests: `test/validate_adjoint_split.jl` (`--sabotage` runs the 11 sabotage cases
 `stade_adjoint_file` differentiates a kernel that has one counted loop with a guard, `for kk = 1:maxit` whose whole body is `if rn > tol ... end` (the form a solver takes when it must stop on a residual and a `while` is not allowed). The unrolled adjoint reverses every forward iteration. At a fixed point every iteration is the same map, so the fixed-point adjoint reverses the **last active iteration** only, and repeats that reverse sweep until the state adjoint stops changing. The forward pass keeps **one slot of tape**, the last active iteration's: a tape position is a function of the loop counter and a stack size a function of the trip count, and both are replaced by the constant 1 (see *the rewrite*). The tape does not grow with the cap `maxit`: measured at the design-note sizes, `fp_array_tanh` (n = 1e6, `maxit` = 1000) 7.45 GiB → 7.6 MiB, `hb_gs1d` (n = 1e5, `maxit` = 1e4) 7.45 GiB → 781 KiB, `ir_mg2d_solve_3` (n1 = 255, `maxit` = 100) 684 MiB → 6.8 MiB, and the scalar-state kernels 40-56 bytes. The sweeps save work only where the reverse contracts faster than the forward (Newton: 2 sweeps for 5 iterations); on the linearly converging corpus kernels the sweeps run were about equal to the forward iterations (Jacobi 293 for 303, Gauss-Seidel 53 for 53, multigrid 18 for 18). What it gives is the derivative of the limit, not of the truncated iteration. `stade_adjoint` applies it by itself, and `stade_adjoint_file` calls `stade_adjoint`: the internal `agen_adjoint_fixedpoint` builds `(initstacks, adjoint, primal_pruned, loop)`, and `agen_fp_adjoint_or_nothing` decides whether to call it. `agen_adjoint_unrolled` is `stade_adjoint` without that choice. It needs `keep_push_pop = false`, `fuse_ii_loops = false` and `primal_outputs = true`. With any other flag, or with a refused loop, STADE prints one `@info` line with the reason and keeps the unrolled adjoint, so the default flags give the v0.5.36 output byte for byte. The validators (`stade_validate_dotprod_file`, `stade_validate_from_baseline`, `stade_validate_gpu_file`) and `val_generate_baseline` use `agen_adjoint_unrolled`: the exact dot-product identity holds only for the unrolled adjoint, the HVP shares the unrolled adjoint's stacks, and a central difference at the baseline's random (loose) tolerance differs from the derivative of the limit (one baseline gave 2.7e-8, the next 0.147). `agen_fp_validator_note` prints one `@info` line when a validator skips the fixed-point reverse.
 
 - **detection** (`agen_fp_detect`, on the source `Expr`). A `for kk = 1:hi` (`hi` a scalar) at any depth of loop and branch nest (`agen_fp_walk_solves!` walks every `for` and `if`), whose body is one `if` with no else. The condition is `rn > tol` or `rn >= tol`: `rn` a Float64 scalar that the body assigns and that is assigned before the loop, `tol` a Float64 scalar or a literal that the body does not assign. The counter `kk` must not appear in the body (an iteration that reads its counter is not the same map each time). State is every array the body writes and every Float64 scalar the body reads before it assigns it and assigns (`agen_split_uev!`). At least one such loop is required; none, or one with no state, raises an error; several are accepted when each passes the refusal rule. Each detected loop carries its enclosing nest (`enclosing`), `inside`/`holds` (another solve loop around it or inside it), `cap_elsewhere` (uses of its cap outside solve headers and bodies) and `stale` (see the entry value, below).
-- **whitelist** (`agen_fp_features`, `agen_fp_refusal`). The path applies only to a loop whose features all appear in a validated corpus kernel; every other loop keeps the unrolled reverse with one `@info` line per reason. Refused: a division by a value computed from a reduction (the conjugate-gradient step length), a nest deeper than 2, an `if` inside the guard, a literal tolerance, the loop's cap read inside the body (an inner bound that uses it would be sized by the trip-count substitution), a call outside `div`, `mod`, `sin`, `cos`, `tanh`. The nest adds (`agen_fp_nest_reasons`): a solve inside or holding another solve; the cap used outside solve headers; an enclosing loop that is not a plain counted loop; an enclosing loop with independent iterations (`agen_fp_carries`: only provable carried-value evidence accepts it, because the GPU stage offloads an independent loop and a sweep cannot run in a thread); an enclosing bound assigned in the loop, depending on an outer counter, or assigned in an outer loop (ragged nests); the cap or tolerance assigned inside an enclosing loop. The rule names no corpus kernel. A new shape needs a validated corpus kernel before the rule accepts it.
+- **whitelist** (`agen_fp_features`, `agen_fp_refusal`). The path applies only to a loop whose features all appear in a validated corpus kernel; every other loop keeps the unrolled reverse with one `@info` line per reason. Refused: a division by a value computed from a reduction (the conjugate-gradient step length), a nest deeper than 4 (v0.8.27: the limit was 2, depth 3 and 4 validated on the CPU, the device stand-ins and a V100), a loop bound that the body assigns (v0.8.26: the one-slot rewrite cut the tier-B prefix tables to one entry while the sizing loop wrote one entry per iteration, BoundsError in `initstacks`; a bound assigned once before the solve loop works), an `if` inside the guard, a literal tolerance, the loop's cap read inside the body (an inner bound that uses it would be sized by the trip-count substitution), a call outside `div`, `mod`, `sin`, `cos`, `tanh`. The nest adds (`agen_fp_nest_reasons`): a solve inside or holding another solve; the cap used outside solve headers; an enclosing loop that is not a plain counted loop; an enclosing loop with independent iterations (`agen_fp_carries`: only provable carried-value evidence accepts it, because the GPU stage offloads an independent loop and a sweep cannot run in a thread); an enclosing bound assigned in the loop, depending on an outer counter, or assigned in an outer loop (ragged nests); the cap or tolerance assigned inside an enclosing loop. The rule names no corpus kernel. A new shape needs a validated corpus kernel before the rule accepts it.
 - **the entry value of the state** (`agen_fp_stale`). The reverse of a solve loop leaves its state at the last iteration's value; the unrolled reverse rolls it back to the value the loop found on entry. A statement that reads the state before a solve loop overwrites it, with its value needed by the adjoint of that statement (`agen_fp_need`: a use other than in a sum, a difference, or a product or quotient with inactive factors), would read the wrong value in the reverse. The scan runs each statement list backwards with the set of states a later solve overwrites; a plain assignment to a scalar ends the path for it (the generated adjoint saves the old value there), a self-update (`x = ... x ...`) is exempt, and scalars that an enclosing loop assigns come back at their end-of-iteration value, so only arrays wrap around an iteration. Measured: a nonlinear read before the solve (`ys = x*x`) gave a 15% to 98% error in the scalar case, at the top level too; an array read after the solve and before the next one overwrites it gave 12%. Both are now refused with a reason. The earlier top-level path (v0.5.37) had the same defect.
 - **the converged state as tape** (`agen_fp_converged_apply`, called from `stade_adjoint_` after the site-level TBR check, only on the one-slot path). The pre-write save of an array that a solve loop updates in place is dropped when the reverse can start from the converged state: the reverse of the last active iteration then reads the converged field the primal left in the array, and no copy of the last iteration's input is stored (the last-iteration slot of the loop's own array, 3 to 2 state arrays per time step). Conditions, each refused with a reason and sabotage-tested: (1) every read of the array in the guard's top-level statements sees an iterate (the read is in a statement that does not write it, before the first or after the last writing statement; a scratch array written, read, then written is refused); (2) the reverse leaves the array as the loop left it: every write at or after the statement holding the loop, at any depth of enclosing loop, keeps its save (`sites[key] === true` on the final sites, after the remat and asnap passes), and none lies inside a solve body; (3) a solve inside a loop (more than one instance) has an unconditional covering pre-write earlier in the same loop body or in a block of an enclosing `if` that holds the solve (`lchain`; a write under an `if` that the solve is outside of does not count) (same canonical loop bounds and subscripts with the loop variables renamed by depth, free symbols not assigned in that loop body), because a later instance's unsaved writes would otherwise be read back by the earlier one; a solve outside any loop has one instance. The adjoint is evaluated at the converged state and differs from the cap-sized tape by O(sqrt(last residual)) (1e-11 at `tol = 1e-24`, 1e-16 at `1e-30`), so the validator no longer compares bit for bit against `tape = :full` when a loop was converted (`conv > 0`; the bound is 1e-9). The two reductions are alternatives, not additive: dropping the outer `w = u` save as well gives a wrong gradient (`phc_heat_steps`, error 0.137 against the unrolled adjoint and 0.187 against a central difference), because after the first reduction the converged `w` of step t-1 comes back from the outer restore (`w[i1] = w_stack`) of step t, which is that save. The conversion is a site decision, so `snap_plan` and the layout drop the stack, its size and its restores without further code. `snap_sites` and `agen_sites` have the same edit; `agen_site_key` is `objectid`-based, so the keys must come from the kernel object that `stade_adjoint_` holds.
 - **the rewrite** (`agen_fp_rewrite_one_slot`, on the generated adjoint; `tape = :full` keeps the earlier two-reverse form `agen_fp_rewrite` as the bit-identical reference for tests). The generated forward loop is `for kk = 1:hi; if rn > tol; <branch-flag store>; body; tape pushes; else <flag store 0> end; post-guard tape writes end`. `agen_fp_one_slot_forward` turns it into `for kk = 1:hi; if rn > tol; body; tape writes; __fp_last = kk; end; end`: the flag stores and the writes after the guard are gone, so an iteration after the guard closed writes nothing and cannot overwrite the last active iteration's slot; `__fp_last` counts the iterations that ran. It refuses (an error at generation) a forward loop that is not one guard with an else branch followed by tape writes only. `agen_fp_slot` then replaces the trip-count expression `max(0, div(hi - 1, 1) + 1)` by 1 in every stack size and tape position of the adjoint and of `initstacks`, and the counter `kk` by 1 in the tape positions of the forward loop, folding the integer arithmetic it leaves (`(kk - 1) * n` → 0). The counter used anywhere else in the generated adjoint is an error. The branch stack is removed from the argument list and from `initstacks`. The reversed loop `for kk = hi:-1:1` is dropped: the sweeps run its body once per sweep on slot 1, without the branch-flag reads (they only fed the guard's test). A host local `__fp_cut` is 1 when `hi >= 1` and the guard is still open after the loop (`rn` still above `tol`: the loop stopped on its cap): then `fp_info[4] = 1`, `fp_info[5] = 2`, no sweep runs and the adjoint raises the cut-off error. Otherwise at most `hi` sweeps run (none when `__fp_last == 0`), then the stop test. Parameter adjoints accumulate in every sweep. If the sweeps hit their cap, `fp_info[5] = 1` and the adjoint raises an error (a sweep that did not settle has changed the adjoint state, so there is no fallback). A loop with `maxit = 0` is not cut off and raises nothing.
@@ -2763,7 +2833,7 @@ the twin on, `split_min_inner = 0`) test the transformation on the CPU shim, whi
 and reports a conflict between threads no barrier orders.
 
 **Gather form of affine stencil adjoints** (`gather_stencil`)
-All GPU backends. The keyword is a level: `0` or `false` restores the v0.4.27 output exactly, `1` gives the gather form alone (the v0.4.28 to v0.4.30 output, byte for byte), `2` or `true` (the default) adds the zero-fold described below. The
+All GPU backends. The keyword is a level: `0` or `false` restores the v0.4.27 output exactly, `1` gives the gather form alone (the v0.4.28 to v0.4.30 output, byte for byte), `2` adds the zero-fold described below, and `true` (the default) means level 5 (the horizontal fusion). Level 6 (framed grids, see the entry v0.8.35 at the end) is opt-in: `gather_stencil = 6`. The
 adjoint of `y[i] = f(x[i-1], x[i], x[i+1])` scatters: iteration `i` adds to
 `xb[i-1]`, `xb[i]` and `xb[i+1]`, so threads collide and every add is atomic.
 The rewrite, run on the ingested adjoint before any other GPU pass, turns such a
@@ -3161,3 +3231,10 @@ A flat kernel of the shape `idx = 1 + (__tid - 1)` (or `lo + (__tid - 1) * -1`),
 **v0.4.69: `row_block` and `col_block` default to 256 (were 0).** Both keywords keep their meaning (the smallest inner length `N` for which the twin is launched; `0` turns the twin off, which gives the v0.4.68 text). Reason: with the defaults of v0.4.68 the opt-in gains of mlp3_push (`row_block`: 79M 3.11 to 2.61 ms; `col_block`: a further 22 %, 8 % and 9 % at 3M, 13M and 79M) were invisible to anyone who did not know the keywords. Both twins are CUDA-only, Float64-only, matched on an exact kernel shape, and every launch tests its sizes at run time and otherwise runs the plain kernel. Text survey before the change: adjoint, adjoint with `primal_outputs = false` and HVP of the 22 bench kernels and the 161 corpus kernels, CUDA and JACC, generated with both defaults and with both set to 0: only mlp3_push and the corpus kernel matvec_loss change (CUDA only; JACC and all other files are byte-identical). `validate_rowblock.jl` and `validate_colblock.jl` now compare the keyword at 256 with the keyword at 0 and check that the omitted keyword equals 256.
 
 **v0.4.70: scratch arrays of the contraction twins are freed at once.** `cgen_contraction_apply` allocated a scratch `CuArray` at each launch site (`__cfs_<kernel>` for a cuBLAS forward product, `__ct_g`, `__ct_g2` and the forward-stage scratch for an adjoint group) and left it to the garbage collector. Since the cuBLAS default (v0.4.62) the arrays of all contractions of one call were live together: transformer_block, V100, adjoint peak 338/1879/4161 MB (v0.4.61, or `cublas = 0`) against 415/2124/4641 MB (v0.4.62 to v0.4.69). `cgen_free_scratch(sc)` emits `CUDA.unsafe_free!(sc)` after the last kernel or gemm that reads the array, in the forward body and at the end of the adjoint group body. The free is stream-ordered, so queued kernels still read the array, and the CUDA.jl pool reuses the block for the next contraction. Adjoint peak after: 348/1554/3500 MB, adjoint time unchanged. The fallback branch (plain kernel) allocates nothing. `validate_cublas.jl` checks the frees in the unit phase and has two sabotage cases (slice 21:22); `ownership_shim.jl` gets `CUDA.unsafe_free!` (logged in `FREED`). The test `validate_carry.jl` keeps its fresh modules alive and turns the collector off around the eval, the same Julia 1.11 crash guard as `validate_hfuse.jl`.
+
+**v0.8.35: framed stencils (`gather_stencil` level 6, opt-in; `true` stays 5, the v0.4.67 text; see the V100 result at the end of this entry).**
+Level 6 gathers the adjoint of a *framed* 2D or 3D stencil: a loop over the interior cells of a flat grid with row length `ld`, where the cell index is `p = o + j * ld + i + 1` (plus `k * ld2` in 3D) with run-time `o` and `ld`, and the receiving arrays are read at `p` plus constant shifts. `cgen_gather_framed_loop` writes a gather loop `__gf_<tag>` over the memory elements of the box. The thread owns element `q`, decodes its digits with `mod` and `div` by `ld`, and tests each offset against the box (one test per digit). The proofs: the digit window needs `ld >= E + (dmax - dmin)`, which `cgen_gather_ge` checks on the outer definitions; the loop starts at 1, steps by 1 or -1 and covers the whole box; the cell index is one raw polynomial; no coordinate is reassigned; the gathered array is never read; other written arrays are owned at `p`. The rest of the loop stays as the residual `__gr_<tag>`.
+Stage B (`STADE_GATHER_FRAMED_FOLD=0` turns it off) folds a later or next-pass residual into a framed gather loop (the zero-fold and the carry fold for framed loops). The conditions: equal geometry, same cell polynomial, the cell lies inside the digit windows and the lexicographic range of the offsets, no other thread reads an array that the residual writes, and no scalar of the residual is read later. The folded block is wrapped in the cell conditions. `STADE_GATHER_RATIO` and `STADE_GATHER_CAP` keep their meaning; the cost gate also applies here (a replay that costs more than the scatter is refused).
+Corpus: `framed_jacobi2d.jl` and `framed_jacobi3d.jl`. `test/validate_gather_framed.jl` has 33 units against the original on the host, 12 fold units, switch units, the corpus phase (adjoint and HVP, with and without fusion, with the oracles) and about 37 sabotage cases. In the mg2d adjoint, level 6 gathers 37 framed loops. 22 residual loops remain. Seven non-relaxation loops are refused by the cost gate, and the transfer loops are out of scope. The GPU text dump of the corpus (2454 sections) is byte-identical to level 5 except for the new framed kernels.
+v0.8.38 repaired a defect of the fold of v0.8.35: the folded residual recomputed its cell index `p` through `mod` and `div`, so the device gate saw two indices of one array and left the loop on the host. The multigrid adjoint kept 30 framed gather loops on the host, and one call took about 60 s at the tiny size (benchmark job 2112816 hit its 30-minute limit). Now a scalar of the residual that is its cell index is replaced by the address of the thread (`q` plus a constant shift). `test/validate_gather_framed.jl` has an offload phase that counts framed gather loops left on the host on the two framed kernels, on the multigrid kernel and on the CUDA file of the benchmark kit (`primal_outputs = false`, `fresh_gradient = true`, `gather_stencil = 6`). The corpus kernels did not show the defect before the multigrid kernel did.
+V100 result of level 6 on the multigrid adjoint (`mg2d_poisson`, Float32, jobs 2112865 and 2112867, `benchmarks/stade_vs_jax/results/mg2d_framed_gather_2026-12-06/README.md`): the adjoint at n2047 takes 14.20 ms at level 5, 13.58 ms at level 6 without the fold (`STADE_GATHER_FRAMED_FOLD=0`) and 13.97 ms with it. At n1023 and n511 level 6 is slower (+2.7 to +5.6 % and +7.5 to +25 %). So `true` stays at level 5.
