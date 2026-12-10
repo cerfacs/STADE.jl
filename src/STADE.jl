@@ -13467,18 +13467,16 @@ end
 # Host statements of one launch. Every array gets a byte offset, packed in order and rounded to 8. The private variant is launched when the total fits
 # the budget and every array pays off, otherwise the plain kernel. An array pays off when the launch has at least `ratio` threads per element, since
 # each block flushes its whole copy, and, if its accumulations sit under no loop (one add per thread), when a block has at least four threads per element.
-function cgen_launch_stmts(stmt, owner::Symbol, idx::Int, fargs::Vector{Symbol}, backend, arrs::Vector{Symbol} = Symbol[], straight::Set{Symbol} = Set{Symbol}(); coarse = nothing)
-    plain = cgen_launch_expr(stmt, owner, idx, fargs, backend)
-    plain_stmts = coarse === nothing ? Any[plain] : cgen_coarse_select(stmt, owner, idx, fargs, backend, coarse, Any[plain])
-    isempty(arrs) && return plain_stmts
-    n_iter = cgen_trip_count(stmt.lo, stmt.step, stmt.hi)
-    pn = Symbol("__pn_", idx)
+# The host half of every private launch: the offsets of the private arrays in the dynamic shared memory (in bytes, each rounded up to 8), and the condition
+# that picks the private kernel: the arrays fit the byte budget, the launch has enough threads for each array and a straight-line array has four threads for each element.
+# `po_prefix` and `tag` name the offset variables.
+function cgen_private_host_test(arrs::Vector{Symbol}, straight, n_iter, pn::Symbol, po_prefix::String, tag, backend)
     out = Any[Expr(:(=), pn, 0)]
     offs = Any[]
     conds = Any[]
     ratio = cgen_private_min_ratio(backend)
     for a in arrs
-        po = Symbol("__po_", a, "_", idx)
+        po = Symbol(po_prefix, a, "_", tag)
         push!(offs, po)
         bytes = Expr(:call, :*, 8, Expr(:call, Expr(:., :Base, QuoteNode(:cld)), Expr(:call, :*, Expr(:call, :length, a), Expr(:call, :sizeof, Expr(:call, :eltype, a))), 8))
         push!(out, Expr(:(=), po, pn))
@@ -13493,6 +13491,16 @@ function cgen_launch_stmts(stmt, owner::Symbol, idx::Int, fargs::Vector{Symbol},
     for c in conds
         cond = Expr(:&&, cond, c)
     end
+    return (out, offs, cond)
+end
+
+function cgen_launch_stmts(stmt, owner::Symbol, idx::Int, fargs::Vector{Symbol}, backend, arrs::Vector{Symbol} = Symbol[], straight::Set{Symbol} = Set{Symbol}(); coarse = nothing)
+    plain = cgen_launch_expr(stmt, owner, idx, fargs, backend)
+    plain_stmts = coarse === nothing ? Any[plain] : cgen_coarse_select(stmt, owner, idx, fargs, backend, coarse, Any[plain])
+    isempty(arrs) && return plain_stmts
+    n_iter = cgen_trip_count(stmt.lo, stmt.step, stmt.hi)
+    pn = Symbol("__pn_", idx)
+    (out, offs, cond) = cgen_private_host_test(arrs, straight, n_iter, pn, "__po_", idx, backend)
     nblocks = Expr(:call, :max, 1, Expr(:call, Expr(:., :Base, QuoteNode(:cld)), n_iter, :nthread_per_block))
     call = Expr(:call, cgen_private_kernel_name(cgen_kernel_fname(owner, idx, backend)), fargs..., offs...)
     private = Expr(:macrocall, backend.launch_macro, nothing,
@@ -16016,6 +16024,16 @@ cgen_contr_tk() = (tk = parse(Int, get(ENV, "STADE_TILE_TK", "16")); tk in (8, 1
 # the load of a tile along the contiguous index of each operand, and a padded right tile (STADE_TILE_LAYOUT=0 restores the earlier text)
 cgen_contraction_layout() = get(ENV, "STADE_TILE_LAYOUT", "1") != "0"
 cgen_contraction_min() = 256
+# Route gate of an adjoint contraction group. The twin route (tile kernels) needs enough blocks to fill the GPU: the tile count of the group, multiplied by the split of the sum
+# (cgen_contraction_splits), must reach a quarter of the 240-block target. Before v0.10.0 a group with a residual atomic add in its seed kernel (a bias gradient) did not count
+# the split, because the seed kernel had no block-private reduction and the twin route was slower for it. Since v0.10.0 the seed kernel has one (cgen_seed_launch_stmts), and
+# every group counts the split. Measured on a V100 (benchmarks/contraction_gate/results): the adjoint of the flow-matching loss (128 x 128 weight gradients, 4 tiles, sum length 65536,
+# three bias gradients) goes from 85.9 ms to 12.9 ms, mpnn_gather stays within 2 % at 1e5 nodes and gains 5 % at 1e6, and transformer_block does not change.
+# The tile counts and the 240-block target are V100 values. STADE_TILE_GATE=0 restores the rule of v0.9.x (only a group with no residual atomic add, or a convolution gather,
+# counts the split), so a measurement on another GPU model can compare the two rules.
+cgen_tile_gate_all() = get(ENV, "STADE_TILE_GATE", "1") != "0"
+# the gate argument of cgen_contraction_emit for one adjoint group: `resid` are the residual atomic adds of its seed kernel, `conv` tells a convolution gather group
+cgen_contraction_gate(resid, conv::Bool) = cgen_tile_gate_all() || isempty(resid) || conv
 
 # The `X[i]` factors of a product `X[i] * Y[j]` of two plain array references, or nothing
 function cgen_contraction_factors(term)
@@ -17359,6 +17377,22 @@ end
 # Adds the contraction twin of every kernel that has one and wraps the launch statement: the twin when its condition holds, the statement as it was otherwise.
 # A forward product gets one tiled kernel. An adjoint product gets a kernel that stores the seeds in a scratch array (allocated by the host function) and one
 # tiled kernel per atomic statement.
+# The launch of the seed kernel of an adjoint contraction group. The seed kernel keeps the atomic adds that are not twin statements (a bias gradient summed over all rows). When it adds into small
+# arrays, a private variant adds them in shared memory by block and adds each block copy to the global array once, as the private variant of a plain kernel does (cgen_launch_stmts). The host
+# picks the variant when every array fits the budget and pays off (threads per element, and four threads per element when the add sits under no loop), and launches the plain seed kernel otherwise.
+function cgen_seed_launch_stmts(plain_launch, launch, ka_call, A, backend)
+    arrs = A.parr
+    isempty(arrs) && return Any[plain_launch]
+    tag = replace(string(A.a.ka_name), "!" => "")
+    n_iter = A.a.count
+    pn = Symbol("__spn_", tag)
+    (out, offs, cond) = cgen_private_host_test(arrs, A.pstraight, n_iter, pn, "__spo_", tag, backend)
+    pcall = Expr(:call, cgen_private_kernel_name(A.a.ka_name), ka_call.args[2:end]..., offs...)
+    private = Expr(:macrocall, backend.launch_macro, nothing, launch.args[3:end-1]..., Expr(:(=), :shmem, pn), pcall)
+    push!(out, emit_if(cond, Any[private], Any[plain_launch]))
+    return out
+end
+
 function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin::Int = cgen_contraction_min(), cublas::Int = 0, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), prec::Type = Float64)
     fwd = Dict{Symbol,Any}()
     nar = Dict{Symbol,Any}()
@@ -17398,7 +17432,9 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
         # the seed kernel keeps every atomic add that is not a twin statement (a bias gradient summed over all rows). The plain kernel takes the split-reduce form for those and the seed kernel
         # does not (mpnn_gather: 3.4 ms against 1.5 ms), so such a group keeps the gate that counts tiles; its twins still split once the group runs
         resid = Any[]; cgen_all_atomic_sites!(a.ka.args[2].args, resid)
-        adj[nm] = (a = a, ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = isempty(resid) || a.conv) for d2 in a.descs], fs = a.fstage === nothing ? nothing : cgen_contraction_emit(a.fstage.desc; cmin))
+        parr = cgen_private_on(backend) ? cgen_private_arrays(a.ka) : Symbol[]
+        adj[nm] = (a = a, ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = cgen_contraction_gate(resid, a.conv)) for d2 in a.descs], fs = a.fstage === nothing ? nothing : cgen_contraction_emit(a.fstage.desc; cmin),
+                   parr = parr, pstraight = Set{Symbol}(x for x in parr if cgen_private_straight(a.ka, x)))
     end
     (isempty(fwd) && isempty(adj)) && return (host, kernels)
     # A forward product that an adjoint stage computes again (the same operands, the same gemm): the forward scratch array is kept in a variable of the host function and the adjoint stage
@@ -17505,7 +17541,8 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
                             push!(body, stage)
                         end
                     end
-                    push!(body, Expr(:macrocall, backend.launch_macro, nothing, launch.args[3:end-1]..., Expr(:call, A.a.ka_name, plain.args[2:end]..., kargs...)))
+                    ka_call = Expr(:call, A.a.ka_name, plain.args[2:end]..., kargs...)
+                    append!(body, cgen_seed_launch_stmts(Expr(:macrocall, backend.launch_macro, nothing, launch.args[3:end-1]..., ka_call), launch, ka_call, A, backend))
                     for (t, d) in zip(A.ts, A.a.descs)
                         call = Expr(:call, t.name, plain.args[2:end]..., d.scratch...)
                         # the probe stands in the target array for each scratch array: the same element type and rank
@@ -17545,6 +17582,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
             haskey(grid, nm) && push!(newk, grid[nm].kdef)
         else
             push!(newk, adj[nm].a.ka)
+            isempty(adj[nm].parr) || push!(newk, cgen_private_kernel(adj[nm].a.ka, adj[nm].parr, backend))
             adj[nm].fs === nothing || push!(newk, adj[nm].fs.kdef)
             for t in adj[nm].ts
                 push!(newk, t.kdef)
@@ -18405,7 +18443,7 @@ function jgen_contraction_apply(host::Expr, kernels::Vector{Expr}; cmin::Int = c
         a = cgen_adjoint_contraction(ps, backend; cmin)
         a === nothing && continue
         resid = Any[]; cgen_all_atomic_sites!(a.ka.args[2].args, resid)
-        ts = Any[cgen_contraction_emit(d2; cmin, sk = true, gate = isempty(resid) || a.conv) for d2 in a.descs]
+        ts = Any[cgen_contraction_emit(d2; cmin, sk = true, gate = cgen_contraction_gate(resid, a.conv)) for d2 in a.descs]
         fs = a.fstage === nothing ? nothing : cgen_contraction_emit(a.fstage.desc; cmin)
         all(t -> t.shmem <= jgen_contraction_max_shmem(), ts) && (fs === nothing || fs.shmem <= jgen_contraction_max_shmem()) || continue
         nl = length(p.call.args) - 1
