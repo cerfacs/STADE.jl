@@ -142,7 +142,8 @@ function inl_inline_calls(kernels::Dict{Symbol,Expr})
     for name in order
         args, body_block = parsed[name]
         confirmed = inl_confirmed_kinds(name, args, body_block)
-        final_stmts = inl_inline_body(name, args, confirmed, body_block.args, finalized, Ref(0))
+        taken = inl_symbols!(Set{Symbol}(args), body_block)
+        final_stmts = inl_inline_body(name, args, confirmed, body_block.args, finalized, Ref(0), taken)
         final_body = Expr(:block, final_stmts...)
         final_expr = Expr(:function, Expr(:call, name, args...), final_body)
         final_kernel = parse_kernel(final_expr)
@@ -323,7 +324,7 @@ end
 # inl_confirmed_kinds), static for the whole caller. `counter` is the per-
 # caller call-site counter, shared recursively.
 function inl_inline_body(caller_name::Symbol, caller_args::Vector{Symbol}, confirmed::Dict{Symbol,Symbol},
-                          stmts::Vector{Any}, finalized::Dict{Symbol,Any}, counter::Ref{Int})
+                          stmts::Vector{Any}, finalized::Dict{Symbol,Any}, counter::Ref{Int}, taken::Set{Symbol})
     result = Any[]
     for stmt in stmts
         if stmt isa Expr && stmt.head == :call
@@ -343,18 +344,18 @@ function inl_inline_body(caller_name::Symbol, caller_args::Vector{Symbol}, confi
             # loop, exactly as a real call would.
             (call_args, prelude) = inl_bind_arg_exprs(callee_name, callee_kernel, call_args, counter[])
             append!(result, prelude)
-            rename_subst = inl_rename_map(callee_kernel, callee_body, counter[])
+            rename_subst = inl_rename_map(callee_kernel, callee_body, counter[], taken)
             renamed_body = inl_substitute_expr(callee_body, rename_subst)
             params_subst = Dict{Symbol,Symbol}(zip(callee_kernel.sig.args, call_args))
             substituted_body = inl_substitute_expr(renamed_body, params_subst)
             append!(result, substituted_body.args)
         elseif stmt isa Expr && stmt.head == :for
-            inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[2].args, finalized, counter)
+            inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[2].args, finalized, counter, taken)
             push!(result, Expr(:for, stmt.args[1], Expr(:block, inner...)))
         elseif stmt isa Expr && stmt.head == :if
-            then_inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[2].args, finalized, counter)
+            then_inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[2].args, finalized, counter, taken)
             if length(stmt.args) == 3
-                els_inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[3].args, finalized, counter)
+                els_inner = inl_inline_body(caller_name, caller_args, confirmed, stmt.args[3].args, finalized, counter, taken)
                 push!(result, Expr(:if, stmt.args[1], Expr(:block, then_inner...), Expr(:block, els_inner...)))
             else
                 push!(result, Expr(:if, stmt.args[1], Expr(:block, then_inner...)))
@@ -436,17 +437,36 @@ end
 # every genuine local of the callee -- assigned-to scalars and
 # for-loop variables that aren't one of the callee's own params --
 # gets a deterministic `_<callee_name>_c<call_site_id>` suffix so
-# repeated inlining of the same callee can never collide.
-function inl_rename_map(callee_kernel, callee_body::Expr, call_site_id::Int)
+# repeated inlining of the same callee can never collide with itself.
+# `taken` holds every name the caller already uses, plus every name an earlier call site produced. A new name that is
+# taken gets one more `_` until it is free: without this a caller variable named like a renamed local is silently
+# overwritten, and the inlined kernel computes something else than the source. A name that is not taken is unchanged.
+function inl_rename_map(callee_kernel, callee_body::Expr, call_site_id::Int, taken::Set{Symbol} = Set{Symbol}())
     params = Set(callee_kernel.sig.args)
     locals = Set{Symbol}()
     inl_collect_locals!(callee_body, params, locals)
     subst = Dict{Symbol,Symbol}()
-    for v in locals
+    for v in sort!(collect(locals); by = string)
         new_name = Symbol(String(v) * "_" * String(callee_kernel.sig.name) * "_c" * string(call_site_id))
+        while new_name in taken
+            new_name = Symbol(String(new_name) * "_")
+        end
+        push!(taken, new_name)
         subst[v] = new_name
     end
     return subst
+end
+
+# every symbol an expression holds
+function inl_symbols!(acc::Set{Symbol}, e)
+    if e isa Symbol
+        push!(acc, e)
+    elseif e isa Expr
+        for a in e.args
+            inl_symbols!(acc, a)
+        end
+    end
+    return acc
 end
 
 function inl_collect_locals!(body_block::Expr, params::Set{Symbol}, locals::Set{Symbol})
@@ -517,6 +537,33 @@ function parse_check_shadow_names(name::Symbol, kinds::Dict{Symbol,Symbol})
         w in floats && error("parse_kernel: `$(w)` in `$(name)` has the name of the shadow of `$(v)` (`$(v)` plus `$(suffix)`); rename one of the two variables")
     end
     return nothing
+end
+
+# STADE builds names that start with `__`: `__cse_N`, `__icse_N`, `__hcse_N`, `__ihcse_N`, `__oldb_N`, `__bnd_N` and more. Each generator numbers its own
+# from 0, and the common-subexpression pass finds its own temporaries by prefix. A source variable with such a name is taken for a temporary, and the
+# derivative comes out wrong or names an undefined variable, with no message about the name. The one family that exists before the generators run is the
+# inliner's `__inl_<callee>_<site>_<i>`: the file functions inline first and pass the inlined kernel on, so that exact form is allowed.
+parse_is_reserved_name(s) = s isa Symbol && startswith(string(s), "__") && !occursin(r"^__inl_.+_[0-9]+_[0-9]+$", string(s))
+
+function parse_reserved_names!(acc::Set{Symbol}, e)
+    if e isa Symbol
+        parse_is_reserved_name(e) && push!(acc, e)
+    elseif e isa Expr
+        for a in e.args
+            parse_reserved_names!(acc, a)
+        end
+    end
+    return acc
+end
+
+# Run on the kernel as the caller wrote it, before any generator. `parse_kernel` itself does not call it, because the GPU stages and the validators read
+# STADE's own output through it, and that output holds these names by construction.
+function parse_check_reserved_names(expr::Expr)
+    bad = sort!(collect(parse_reserved_names!(Set{Symbol}(), expr)); by = string)
+    isempty(bad) && return nothing
+    name = expr.head == :function && expr.args[1] isa Expr && expr.args[1].head == :call ? expr.args[1].args[1] : :unknown
+    error("parse_kernel: `$(join(bad, "`, `"))` in `$(name)` start" * (length(bad) == 1 ? "s" : "") * " with `__`, which STADE reserves for the names it builds; rename " *
+          (length(bad) == 1 ? "it" : "them") * ". If the source is STADE output, run `stade_freeze_names` on it first")
 end
 
 function parse_infer_indep_dep(args::Vector{Symbol}, kinds::Dict{Symbol,Symbol})
@@ -7634,6 +7681,9 @@ cgen_gather_cap() = parse(Int, get(ENV, "STADE_GATHER_CAP", "1024"))
 # statements 3.5 to 5.8 over 2.6 to 3.9. The threshold lies between the first two measured points. STADE_GATHER_RATIO overrides it (a debugging switch).
 cgen_gather_ratio() = parse(Float64, get(ENV, "STADE_GATHER_RATIO", "0.8"))
 
+# STADE_GATHER_FRAMED_FOLD=0 keeps the residual loops of the framed gather loops apart (level 6 without the zero-fold of the framed loops; a debugging and measuring switch).
+cgen_gather_framed_fold_enabled() = get(ENV, "STADE_GATHER_FRAMED_FOLD", "1") != "0"
+
 # Work of an expression in units of one floating-point add: a load or an operation counts 1, a division or a square root 4, mod and div 8, a transcendental 20.
 function cgen_opw(e)
     e isa Expr || return 0.0
@@ -7952,8 +8002,9 @@ function cgen_gather_periodic_inverse(idxe, body, var::Symbol, amin, amax, jv::S
     return g
 end
 
-# The replacement statements for one `for` statement, or nothing when the loop does not qualify. `tag` makes the new names unique.
-function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
+# The checks that every gather rewrite makes first. Returns (loop variable, body, scalars the loop assigns), or nothing.
+# Level 3: a scalar that every iteration starts at a literal (an adjoint's `cb = 0.0` reset) is assigned that literal at the top of the returned body.
+function cgen_gather_prelude(stmt, ctx)
     stmt.kind == :for || return nothing
     (stmt.step isa Integer && abs(stmt.step) == 1) || return nothing
     var, body = stmt.var, stmt.body
@@ -7962,7 +8013,6 @@ function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
     # a scalar the loop assigns must be defined before every use in the same iteration, so a replay at another index sees the same values
     scalars = Set{Symbol}(s.lhs for s in body if s.lhs isa Symbol)
     var in scalars && return nothing
-    # level 3: a scalar that every iteration starts at a literal (an adjoint's `cb = 0.0` reset) is assigned that literal at the top
     if ctx !== nothing && !isempty(ctx.resets)
         defd0 = Set{Symbol}(); rbd = Symbol[]
         for s in body
@@ -7986,7 +8036,12 @@ function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
         end
         s.lhs isa Symbol && push!(defined, s.lhs)
     end
-    # per array: writes (statement, is accumulation, index) and reads (statement, index); the self-read of an accumulation is not a read
+    return (var, body, scalars)
+end
+
+# Per array: writes (statement, is accumulation, index) and reads (statement, index); the self-read of an accumulation is not a read. `accs` maps the statement
+# of an accumulation to (array, index, term). Returns (writes, reads, accs), or nothing when a write goes to something that is not an array element.
+function cgen_gather_access(body)
     writes = Dict{Symbol,Vector{Any}}()
     reads = Dict{Symbol,Vector{Any}}()
     accs = Dict{Int,Any}()
@@ -8013,6 +8068,17 @@ function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
             push!(get!(reads, arr, Any[]), (k, length(idxs) == 1 ? idxs[1] : nothing))
         end
     end
+    return (writes, reads, accs)
+end
+
+# The replacement statements for one `for` statement, or nothing when the loop does not qualify. `tag` makes the new names unique.
+function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
+    pre = cgen_gather_prelude(stmt, ctx)
+    pre === nothing && return nothing
+    var, body, scalars = pre
+    acc = cgen_gather_access(body)
+    acc === nothing && return nothing
+    writes, reads, accs = acc
     first_val, last_val = stmt.lo, stmt.hi
     amin, amax = stmt.step == 1 ? (first_val, last_val) : (last_val, first_val)
     jv = Symbol("__gj_", tag)
@@ -8135,11 +8201,574 @@ function cgen_gather_loop(stmt, tag::Int, ctx = nothing)
     return NamedTuple[gather, merge(stmt, (body = rest,))]
 end
 
+# ---- gather form over a framed grid (gather_stencil level 6) ----
+# A multigrid kernel keeps the cells of a grid in a flat array with a frame of cells around the interior box. Its loop runs over the interior cells as one flat range
+# (the coordinates come from mod and div) and a cell has the linear index `p = o + j * ld + i + 1` (plus `k * ld2` in 3D) with run-time o and ld. The adjoint of a stencil
+# sweep adds into p plus a shift of whole rows and columns, so no index is a literal offset from the loop variable and cgen_gather_loop refuses the loop.
+# Here a thread owns one memory element q. It cuts q into digits (one mod and one div for each coordinate beyond the first), and for each shift of the stencil it tests whether
+# the cell that sends to q lies in the box. A digit window is unique when the row length is at least the box width plus the spread of the shifts, which the rewrite proves from the
+# definitions of the scalars (ctx.odefs), or it refuses the loop.
+
+# a polynomial with integer coefficients: Dict(sorted atoms => coefficient)
+function cgen_poly_add(a, b, sg::Int)
+    d = copy(a)
+    for (m, c) in b
+        v = get(d, m, 0) + sg * c
+        v == 0 ? delete!(d, m) : (d[m] = v)
+    end
+    return d
+end
+
+function cgen_poly_mul(a, b)
+    d = Dict{Vector{Symbol},Int}()
+    for (ma, ca) in a, (mb, cb) in b
+        m = sort!(vcat(ma, mb))
+        v = get(d, m, 0) + ca * cb
+        v == 0 ? delete!(d, m) : (d[m] = v)
+    end
+    return d
+end
+
+# the polynomial of an integer expression, or nothing. `atom_of(sym)` is nothing (a plain atom), false (the symbol is not allowed) or a polynomial.
+function cgen_poly(e, atom_of, depth::Int = 0)
+    P = Dict{Vector{Symbol},Int}
+    e isa Integer && return e == 0 ? P() : P(Symbol[] => Int(e))
+    if e isa Symbol
+        a = atom_of(e)
+        a === false && return nothing
+        return a === nothing ? P(Symbol[e] => 1) : a
+    end
+    (e isa Expr && e.head == :call && length(e.args) >= 2 && depth < 24) || return nothing
+    ps = Any[cgen_poly(a, atom_of, depth + 1) for a in e.args[2:end]]
+    any(isnothing, ps) && return nothing
+    op = e.args[1]
+    r = P()
+    if op == :+
+        for p in ps
+            r = cgen_poly_add(r, p, 1)
+        end
+    elseif op == :- && length(ps) == 1
+        r = cgen_poly_add(r, ps[1], -1)
+    elseif op == :- && length(ps) == 2
+        r = cgen_poly_add(ps[1], ps[2], -1)
+    elseif op == :*
+        r = ps[1]
+        for p in ps[2:end]
+            r = cgen_poly_mul(r, p)
+        end
+    else
+        return nothing
+    end
+    return r
+end
+
+# the expression of a polynomial (sorted: higher degree first)
+function cgen_poly_expr(P)
+    isempty(P) && return 0
+    ms = sort(collect(P), by = kv -> (-length(kv[1]), string(kv[1])))
+    function term(m, c)
+        t = nothing
+        for a in m
+            t = t === nothing ? a : Expr(:call, :*, t, a)
+        end
+        t === nothing && return c
+        return c == 1 ? t : Expr(:call, :*, c, t)
+    end
+    acc = nothing
+    for (m, c) in ms
+        if acc === nothing
+            acc = c > 0 ? term(m, c) : isempty(m) ? c : Expr(:call, :-, term(m, -c))
+        else
+            acc = Expr(:call, c > 0 ? :+ : :-, acc, term(m, abs(c)))
+        end
+    end
+    return acc
+end
+
+# the polynomial cut at the coordinate atoms: (coefficient of each coordinate atom, the part without any), or nothing when a monomial holds one of them twice or two of them
+function cgen_poly_split(P, coords::Vector{Symbol})
+    coef = Dict{Symbol,Dict{Vector{Symbol},Int}}(c => Dict{Vector{Symbol},Int}() for c in coords)
+    rest = Dict{Vector{Symbol},Int}()
+    for (m, c) in P
+        hit = [a for a in m if a in coords]
+        length(hit) > 1 && return nothing
+        if isempty(hit)
+            rest[m] = c
+        else
+            m2 = copy(m)
+            deleteat!(m2, findfirst(==(hit[1]), m2))
+            coef[hit[1]][m2] = c
+        end
+    end
+    return (coef, rest)
+end
+
+# the replacement statements for one `for` statement over a framed grid, or nothing when the loop does not qualify
+function cgen_gather_framed_loop(stmt, tag::Int, ctx)
+    ctx === nothing && return nothing
+    pre = cgen_gather_prelude(stmt, ctx)
+    pre === nothing && return nothing
+    var, body, scalars = pre
+    ac = cgen_gather_access(body)
+    ac === nothing && return nothing
+    writes, reads, accs = ac
+    amin, amax = stmt.step == 1 ? (stmt.lo, stmt.hi) : (stmt.hi, stmt.lo)
+    (amin == 1) || return nothing
+    odefs = ctx.odefs
+    call(f, args...) = Expr(:call, f, args...)
+    add(e, c) = c == 0 ? e : e isa Integer ? e + c : call(c > 0 ? :+ : :-, e, abs(c))
+    # a scalar the loop assigns is stable when every assignment is the same array-free expression; canon expands the stable scalars (nothing when one is not)
+    defs = Dict{Symbol,Vector{Any}}()
+    for s in body
+        s.lhs isa Symbol && push!(get!(defs, s.lhs, Any[]), s.rhs)
+    end
+    scal = Set(keys(defs))
+    memo = Dict{Symbol,Any}()
+    busy = Set{Symbol}()
+    function canon(e)
+        if e isa Symbol
+            (e == var || !(e in scal)) && return e
+            haskey(memo, e) && return memo[e]
+            e in busy && return nothing
+            push!(busy, e)
+            r = nothing
+            if !any(cgen_expr_has_ref, defs[e])
+                cs = Any[canon(d) for d in defs[e]]
+                (all(!isnothing, cs) && all(==(cs[1]), cs)) && (r = cs[1])
+            end
+            delete!(busy, e)
+            return memo[e] = r
+        end
+        e isa Expr || return e
+        args = Any[canon(a) for a in e.args[2:end]]
+        any(isnothing, args) && return nothing
+        return Expr(e.head, e.args[1], args...)
+    end
+    # the coordinates: a stable scalar `mod(var - 1, E) + 1`, `mod(div(var - 1, S), E) + 1` or `div(var - 1, S) + 1`
+    V1 = Expr(:call, :-, var, 1)
+    callf(e, f, n) = e isa Expr && e.head == :call && e.args[1] == f && length(e.args) == n + 1
+    inv_ok(e) = !cgen_expr_has_ref(e) && !(var in cgen_expr_symbols(e)) && isdisjoint(cgen_expr_symbols(e), scal)
+    function coord_form(ce)
+        (callf(ce, :+, 2) && ce.args[3] == 1) || return nothing
+        x = ce.args[2]
+        if callf(x, :mod, 2) && inv_ok(x.args[3])
+            a = x.args[2]
+            a == V1 && return (1, x.args[3])
+            (callf(a, :div, 2) && a.args[2] == V1 && inv_ok(a.args[3])) && return (a.args[3], x.args[3])
+        elseif callf(x, :div, 2) && x.args[2] == V1 && inv_ok(x.args[3])
+            return (x.args[3], nothing)
+        end
+        return nothing
+    end
+    ckey = Dict{String,Int}()
+    cinfo = Dict{Int,Any}()
+    cname = Dict{Symbol,Int}()
+    for nm in sort(collect(scal))
+        ce = canon(nm)
+        ce === nothing && continue
+        cf = coord_form(ce)
+        cf === nothing && continue
+        cid = get!(ckey, string(ce), length(ckey) + 1)
+        cinfo[cid] = cf
+        cname[nm] = cid
+    end
+    nc = length(cinfo)
+    (nc == 2 || nc == 3) || return nothing
+    ids = collect(keys(cinfo))
+    count(c -> cinfo[c][1] == 1, ids) == 1 || return nothing
+    count(c -> cinfo[c][2] === nothing, ids) <= 1 || return nothing
+    fac(e) = cgen_gather_factors(e, odefs)
+    order = sort(ids, by = c -> cinfo[c][1] == 1 ? 0 : length(fac(cinfo[c][1])))
+    # each stride is the product of the extents below it, and the extents multiply to the loop length
+    below = String[]
+    total = String[]
+    for (m, c) in enumerate(order)
+        S, E = cinfo[c]
+        (S == 1 ? isempty(below) : fac(S) == sort(below)) || return nothing
+        if E === nothing
+            m == nc || return nothing
+            rest = copy(fac(amax))
+            for f in fac(S)
+                i = findfirst(==(f), rest)
+                i === nothing && return nothing
+                deleteat!(rest, i)
+            end
+            append!(total, rest)
+        else
+            append!(below, fac(E))
+            append!(total, fac(E))
+        end
+    end
+    fac(amax) == sort(total) || return nothing
+    catom = Dict{Int,Symbol}(c => Symbol("__gc", pos) for (pos, c) in enumerate(order))
+    cats = Symbol[catom[c] for c in order]
+    # polynomials of index expressions: raw (the scalars of the source) and normalized (outer scalars that are products or aliases expanded, to compare strides)
+    function mkatom(norm::Bool)
+        memo_p = Dict{Symbol,Any}()
+        busy_o = Set{Symbol}()
+        function f(s::Symbol)
+            haskey(cname, s) && return Dict{Vector{Symbol},Int}(Symbol[catom[cname[s]]] => 1)
+            if s in scal
+                haskey(memo_p, s) && return memo_p[s]
+                memo_p[s] = false
+                p = canon(s) === nothing ? nothing : cgen_poly(defs[s][1], f)
+                return memo_p[s] = (p === nothing ? false : p)
+            end
+            if norm && haskey(odefs, s) && !(s in busy_o)
+                d = odefs[s]
+                if (d isa Symbol || (d isa Expr && d.head == :call && d.args[1] == :*)) && !(s in cgen_expr_symbols(d))
+                    push!(busy_o, s)
+                    p = cgen_poly(d, f)
+                    delete!(busy_o, s)
+                    (p !== nothing && length(p) == 1 && first(values(p)) == 1) && return p
+                end
+            end
+            return nothing
+        end
+        return f
+    end
+    fraw, fnorm = mkatom(false), mkatom(true)
+    function ixp(ix)
+        r, n = cgen_poly(ix, fraw), cgen_poly(ix, fnorm)
+        (r === nothing || n === nothing) && return nothing
+        sr, sn = cgen_poly_split(r, cats), cgen_poly_split(n, cats)
+        (sr === nothing || sn === nothing) && return nothing
+        # no polynomial of the loop variable in the part that is not a coordinate
+        any(m -> var in m, keys(sn[2])) && return nothing
+        return (raw = sr, norm = sn, full = n)
+    end
+    # the arrays: gathered (accumulated at more than one index, never read), owned (every access at one index), or refused
+    gathered = Symbol[]
+    owned = Symbol[]
+    own_idx = Dict{Symbol,Any}()
+    for (arr, w) in writes
+        r = get(reads, arr, Any[])
+        idxs = Any[x[3] for x in w]
+        append!(idxs, Any[x[2] for x in r])
+        any(isnothing, idxs) && return nothing
+        pols = Any[ixp(ix) for ix in idxs]
+        any(isnothing, pols) && return nothing
+        distinct = unique(Any[p.full for p in pols])
+        if length(distinct) > 1
+            (isempty(r) && all(x -> x[2], w)) || return nothing
+            push!(gathered, arr)
+        else
+            push!(owned, arr)
+            own_idx[arr] = pols[1]
+        end
+    end
+    isempty(gathered) && return nothing
+    sort!(gathered)
+    gset = Set(gathered)
+    # the targets, in the order of the body
+    tlist = sort([k for (k, a) in accs if a[1] in gset])
+    tpol = Dict{Int,Any}(k => ixp(accs[k][2]) for k in tlist)
+    # the strides of the first target: 1, L and L * L (the flat strides of the loop are checked above, here the strides in memory)
+    t1 = tpol[tlist[1]]
+    mnorm = [t1.norm[1][cats[c]] for c in 1:nc]
+    mnorm[1] == Dict{Vector{Symbol},Int}(Symbol[] => 1) || return nothing
+    (length(mnorm[2]) == 1 && first(values(mnorm[2])) == 1 && length(first(keys(mnorm[2]))) == 1) || return nothing
+    Ln = first(keys(mnorm[2]))[1]
+    nc == 2 || mnorm[3] == Dict{Vector{Symbol},Int}(Symbol[Ln, Ln] => 1) || return nothing
+    mraw = [t1.raw[1][cats[c]] for c in 1:nc]
+    (length(mraw[2]) == 1 && first(values(mraw[2])) == 1 && length(first(keys(mraw[2]))) == 1) || return nothing
+    Lr = first(keys(mraw[2]))[1]
+    same_cell(p) = all(c -> p.norm[1][cats[c]] == mnorm[c], 1:nc)
+    for k in tlist
+        same_cell(tpol[k]) || return nothing
+    end
+    for arr in owned
+        same_cell(own_idx[arr]) || return nothing
+    end
+    # the cell index scalars: a stable scalar that is the cell's own linear index (`p`), replaced by q minus the shift in a replay
+    special = Dict{Symbol,Any}()
+    spoly = Dict{Symbol,Any}()
+    for nm in sort(collect(scal))
+        (haskey(cname, nm) || canon(nm) === nothing) && continue
+        p = ixp(nm)
+        (p !== nothing && same_cell(p)) && (special[nm] = p.raw[2]; spoly[nm] = p)
+    end
+    # the shift of each target from the first one, as whole rows and columns: (dk, dj, di)
+    base_n, base_r = t1.norm[2], t1.raw[2]
+    function skey(npoly)
+        d = cgen_poly_add(npoly, base_n, -1)
+        di = 0; dj = 0; dk = 0
+        for (m, c) in d
+            if isempty(m)
+                di = c
+            elseif m == Symbol[Ln]
+                dj = c
+            elseif nc == 3 && m == Symbol[Ln, Ln]
+                dk = c
+            else
+                return nothing
+            end
+        end
+        return (dk, dj, di)
+    end
+    kkey = Dict{Int,Any}()
+    for k in tlist
+        kk = skey(tpol[k].norm[2])
+        kk === nothing && return nothing
+        kkey[k] = kk
+    end
+    offsets = sort(unique(collect(values(kkey))))
+    length(offsets) <= 27 || return nothing
+    length(offsets) > 1 || return nothing
+    rep = Dict{Any,Int}()
+    for k in tlist
+        haskey(rep, kkey[k]) || (rep[kkey[k]] = k)
+    end
+    # the digit windows: the digit of the cell plus its shift, moved by b so that the smallest one is 0, has to fit in 0:L-1
+    dpos(key, c) = c == 1 ? key[3] : c == 2 ? key[2] : key[1]
+    dmin = [minimum(dpos(key, c) for key in offsets) for c in 1:nc]
+    dmax = [maximum(dpos(key, c) for key in offsets) for c in 1:nc]
+    bpos = [-(1 + dmin[c]) for c in 1:nc]
+    # the outer scalars replaced by their definitions as far as the definition stays affine (`n2 = div(n1 - 1, 2)` stays a symbol, `ld2 = n2 + 2` is expanded)
+    function expand(e, depth = 0)
+        if e isa Symbol
+            (depth < 8 && haskey(odefs, e) && !(e in cgen_expr_symbols(odefs[e]))) || return e
+            ed = expand(odefs[e], depth + 1)
+            return cgen_gather_affine(ed) === nothing ? e : ed
+        end
+        e isa Expr || return e
+        return Expr(e.head, e.args[1], Any[expand(a, depth) for a in e.args[2:end]]...)
+    end
+    for c in 1:nc - 1
+        E = cinfo[order[c]][2]
+        E === nothing && return nothing
+        cgen_gather_ge(expand(Lr), expand(add(E, dmax[c] + bpos[c] + 1))) || return nothing
+    end
+    # the thread
+    q = Symbol("__gf_", tag)
+    usym = Symbol("__gu_", tag)
+    dsym = Symbol[Symbol("__gd", tag, "_", c) for c in 1:nc]
+    bias = Dict{Vector{Symbol},Int}()
+    bpos[1] != 0 && (bias[Symbol[]] = bpos[1])
+    bpos[2] != 0 && (bias[Symbol[Lr]] = bpos[2])
+    nc == 3 && bpos[3] != 0 && (bias[Symbol[Lr, Lr]] = bpos[3])
+    upoly = cgen_poly_add(bias, base_r, -1)
+    uexpr = isempty(upoly) ? q : call(:+, q, cgen_poly_expr(upoly))
+    qplus(p) = isempty(p) ? q : call(:+, q, cgen_poly_expr(p))
+    gbody = NamedTuple[]
+    for arr in gathered
+        push!(gbody, (kind = :assign, lhs = Symbol("__ga_", arr), rhs = 0.0))
+        push!(gbody, (kind = :assign, lhs = Symbol("__gh_", arr), rhs = 0))
+    end
+    push!(gbody, (kind = :assign, lhs = usym, rhs = uexpr))
+    push!(gbody, (kind = :assign, lhs = dsym[1], rhs = call(:mod, usym, Lr)))
+    if nc == 2
+        push!(gbody, (kind = :assign, lhs = dsym[2], rhs = call(:div, usym, Lr)))
+    else
+        rsym = Symbol("__gr_", tag)
+        push!(gbody, (kind = :assign, lhs = rsym, rhs = call(:div, usym, Lr)))
+        push!(gbody, (kind = :assign, lhs = dsym[2], rhs = call(:mod, rsym, Lr)))
+        push!(gbody, (kind = :assign, lhs = dsym[3], rhs = call(:div, rsym, Lr)))
+    end
+    fold_at = length(gbody)
+    gather_work = 16.0 * (nc - 1) + 2.0 * nc
+    # statements: the scalars an offset needs, with the owned arrays as scalars (see cgen_gather_loop)
+    oset = Set(owned)
+    own_name(arr) = Symbol("__ow_", arr)
+    function own_ren(e)
+        e isa Expr || return e
+        (e.head == :ref && length(e.args) == 2 && e.args[1] in oset) && return own_name(e.args[1])
+        return Expr(e.head, Any[own_ren(a) for a in e.args]...)
+    end
+    # the position in the loop of the cell whose digits, moved by the shift `key`, are those of q, and the tests that the cell lies in the box
+    function cell_wexpr(key)
+        wterms = Any[add(dsym[c], -(bpos[c] + dpos(key, c) + 1)) for c in 1:nc]
+        for c in 2:nc
+            wterms[c] = call(:*, wterms[c], cinfo[order[c]][1])
+        end
+        return call(:+, wterms..., 1)
+    end
+    function cell_conds(key, wexpr)
+        conds = Any[]
+        for c in 1:nc
+            sh = bpos[c] + dpos(key, c)
+            push!(conds, call(:>=, dsym[c], 1 + sh))
+            E = cinfo[order[c]][2]
+            E === nothing || push!(conds, call(:<=, dsym[c], add(E, sh)))
+        end
+        cinfo[order[nc]][2] === nothing && push!(conds, call(:<=, wexpr, amax))
+        return conds
+    end
+    function wrap_conds(blk, conds)
+        for cnd in reverse(conds)
+            blk = NamedTuple[(kind = :if, cond = cnd, then = blk, els = NamedTuple[])]
+        end
+        return blk
+    end
+    prog = Vector{Any}(nothing, length(body))
+    for (k, s) in enumerate(body)
+        if s.lhs isa Symbol
+            prog[k] = (s.lhs, own_ren(s.rhs))
+        elseif haskey(accs, k) && accs[k][1] in oset
+            nm = own_name(accs[k][1])
+            prog[k] = (nm, call(:+, nm, own_ren(accs[k][3])))
+        elseif !(haskey(accs, k)) && s.lhs.args[1] in oset
+            prog[k] = (own_name(s.lhs.args[1]), own_ren(s.rhs))
+        end
+    end
+    prog0 = copy(prog)
+    for (k, s) in enumerate(body)
+        (s.lhs isa Symbol && (haskey(cname, s.lhs) || haskey(special, s.lhs))) && (prog[k] = nothing)
+    end
+    scalars = union(scalars, Set{Symbol}(own_name(a) for a in owned))
+    terms = Dict{Int,Any}(k => (accs[k][1], kkey[k], own_ren(accs[k][3])) for k in tlist)
+    for (ti, key) in enumerate(offsets)
+        ks = sort([k for (k, t) in terms if t[2] == key])
+        needed = Set{Symbol}()
+        keep = Set{Int}(ks)
+        for k in length(body):-1:1
+            if k in ks
+                needed = union(needed, intersect(cgen_read_vars(terms[k][3]), scalars))
+            elseif prog[k] !== nothing && prog[k][1] in needed
+                push!(keep, k)
+                delete!(needed, prog[k][1])
+                union!(needed, intersect(cgen_read_vars(prog[k][2]), scalars))
+            end
+        end
+        length(keep) > cgen_gather_cap() && return nothing
+        # the cell that sends to q through this shift: its digits, its cell indices, and its position in the loop
+        cand = Any[add(dsym[c], -(bpos[c] + dpos(key, c))) for c in 1:nc]
+        rest_t = tpol[rep[key]].raw[2]
+        ren = Dict{Symbol,Any}(s => Symbol(s, "_g", tag, "_", ti) for s in scalars)
+        for (nm, c) in cname
+            ren[nm] = cand[findfirst(==(c), order)]
+        end
+        for (nm, rest) in special
+            ren[nm] = qplus(cgen_poly_add(rest, rest_t, -1))
+        end
+        wexpr = cell_wexpr(key)
+        ren[var] = wexpr
+        blk = NamedTuple[]
+        for arr in owned
+            if own_name(arr) in needed
+                push!(blk, (kind = :assign, lhs = ren[own_name(arr)], rhs = Expr(:ref, arr, qplus(cgen_poly_add(own_idx[arr].raw[2], rest_t, -1)))))
+            end
+        end
+        touched = Set{Symbol}()
+        for k in sort(collect(keep))
+            if k in ks
+                arr, _, e = terms[k]
+                acc = Symbol("__ga_", arr)
+                se = cgen_subst_expr(e, ren)
+                gather_work += cgen_opw(se) + 1.0
+                push!(blk, (kind = :assign, lhs = acc, rhs = Expr(:call, :+, acc, se)))
+                if !(arr in touched)
+                    push!(touched, arr)
+                    push!(blk, (kind = :assign, lhs = Symbol("__gh_", arr), rhs = 1))
+                end
+            else
+                se = cgen_subst_expr(prog[k][2], ren)
+                gather_work += cgen_opw(se)
+                push!(blk, (kind = :assign, lhs = ren[prog[k][1]], rhs = se))
+            end
+        end
+        # the cell has to be in the box: each digit in its window, and the last coordinate by the position in the loop
+        conds = cell_conds(key, wexpr)
+        gather_work += length(conds)
+        push!(gbody, wrap_conds(blk, conds)[1])
+    end
+    for arr in gathered
+        ref = Expr(:ref, arr, q)
+        push!(gbody, (kind = :if, cond = call(:>, Symbol("__gh_", arr), 0),
+                      then = NamedTuple[(kind = :assign, lhs = ref, rhs = Expr(:call, :+, ref, Symbol("__ga_", arr)))], els = NamedTuple[]))
+    end
+    body_work = sum(haskey(terms, k) ? cgen_opw(terms[k][3]) + 1.0 : prog0[k] === nothing ? 0.0 : cgen_opw(prog0[k][2]) for k in 1:length(body); init = 0.0)
+    worth = cgen_gather_worth(gather_work, body_work, length(terms))
+    worth || return nothing
+    # the range of memory that a target can reach: the first cell with the smallest shift to the last cell with the largest one
+    Sl, El = cinfo[order[nc]]
+    ext_last = El === nothing ? call(:+, call(:div, call(:-, amax, 1), call(:max, Sl, 1)), 1) : El
+    lo = cgen_poly_expr(cgen_poly_add(tpol[rep[offsets[1]]].raw[2], reduce((a, b) -> cgen_poly_add(a, b, 1), mraw), 1))
+    hi = call(:+, cgen_poly_expr(tpol[rep[offsets[end]]].raw[2]),
+              Any[(ext = c == nc ? ext_last : cinfo[order[c]][2]; c == 1 ? ext : call(:*, cgen_poly_expr(mraw[c]), ext)) for c in 1:nc]...)
+    gather = (kind = :for, var = q, lo = lo, hi = hi, step = 1, body = gbody)
+    rest = NamedTuple[s for (k, s) in enumerate(body) if !haskey(terms, k)]
+    residual_dead = all(s -> s.lhs isa Symbol && startswith(string(s.lhs), "__"), rest)
+    # The zero-fold (see cgen_gather_fold_pair). The residual loop is named `__gr_<tag>` and ctx.recs keeps what a later gather loop has to know of it: the cells it
+    # visits (the loop length and the form of every coordinate), the one polynomial of the cell index at which it touches every array, and the arrays it writes.
+    # ctx.folds keeps, for this gather loop, the function that puts a residual loop with the same cells into the thread of the cell.
+    geo = (amax, Any[cinfo[c] for c in order])
+    rvar = Symbol("__gr_", tag)
+    rec = nothing
+    if !residual_dead
+        written = Set{Symbol}()
+        praws = Any[]
+        refs_ok = true
+        for s in rest
+            refs = Any[]
+            if s.lhs isa Expr
+                push!(written, s.lhs.args[1])
+                push!(refs, (s.lhs.args[1], s.lhs.args[2:end]))
+            end
+            cgen_gather_refs!(s.rhs, refs)
+            for (arr, idxs) in refs
+                pr = length(idxs) == 1 ? ixp(idxs[1]) : nothing
+                pr === nothing ? (refs_ok = false) : push!(praws, pr.raw)
+            end
+        end
+        # the scalars of the residual that are its cell index (`p`): a fold gives them the address of the thread instead of a chain of mod and div
+        single = refs_ok && length(unique(praws)) == 1
+        pnames = single ? Symbol[nm for nm in sort(collect(keys(spoly))) if spoly[nm].raw == praws[1]] : Symbol[]
+        single && (rec = (geo = geo, praw = praws[1], written = written, pnames = pnames))
+    end
+    ctx.folds[q] = function (R, rc)
+        rc.geo == geo || return nothing
+        pp = nothing
+        for nm in sort(collect(keys(spoly)))
+            spoly[nm].raw == rc.praw && (pp = spoly[nm]; break)
+        end
+        pp === nothing && return nothing
+        key = skey(pp.norm[2])
+        key === nothing && return nothing
+        # the digit windows were proved for the shifts of the terms; the cell itself has to lie within them, and its address within the range of the threads
+        all(c -> dmin[c] <= dpos(key, c) <= dmax[c], 1:nc) || return nothing
+        (offsets[1] <= key <= offsets[end]) || return nothing
+        # an array that the residual writes is touched by this loop only at its own element
+        for (arr, idxs) in cgen_gather_stmt_refs!(gbody, Any[])
+            (arr in rc.written && !(length(idxs) == 1 && idxs[1] === q)) && return nothing
+        end
+        wsym = Symbol("__gw_", tag)
+        # the cell of the fold is the one whose own address is q plus a constant (the cell polynomial minus the polynomial of the first target, minus the shift of the key):
+        # a scalar that is the cell index is replaced by that address, so the device gate sees every access of the fold at the element of the thread
+        qexp = nothing
+        if !isempty(rc.pnames)
+            shp = Dict{Vector{Symbol},Int}()
+            key[3] != 0 && (shp[Symbol[]] = key[3])
+            key[2] != 0 && (shp[Symbol[Lr]] = key[2])
+            key[1] != 0 && (shp[Symbol[Lr, Lr]] = key[1])
+            qexp = qplus(cgen_poly_add(cgen_poly_add(pp.raw[2], base_r, -1), shp, -1))
+        end
+        locals = Set{Symbol}(s.lhs for s in R.body if s.lhs isa Symbol)
+        stmts = cgen_gather_fold_stmts(R, (var = wsym,), tag, locals)
+        if qexp !== nothing
+            sub = Dict{Symbol,Any}(Symbol(nm, "_z", tag) => qexp for nm in rc.pnames)
+            stmts = NamedTuple[merge(s, (lhs = cgen_subst_expr(s.lhs, sub), rhs = cgen_subst_expr(s.rhs, sub))) for s in stmts if !(s.lhs isa Symbol && haskey(sub, s.lhs))]
+        end
+        isempty(stmts) && return nothing
+        wexpr = cell_wexpr(key)
+        blk = NamedTuple[(kind = :assign, lhs = wsym, rhs = wexpr); stmts]
+        return (fold_at, wrap_conds(blk, cell_conds(key, wexpr)))
+    end
+    rec === nothing || (ctx.recs[rvar] = rec)
+    if residual_dead
+        return NamedTuple[gather]
+    end
+    ren_r = Dict{Symbol,Any}(var => rvar)
+    resid = merge(stmt, (var = rvar, body = NamedTuple[merge(s, (lhs = cgen_subst_expr(s.lhs, ren_r), rhs = cgen_subst_expr(s.rhs, ren_r))) for s in rest]))
+    return NamedTuple[gather, resid]
+end
+
 function cgen_gather_expand(body::Vector{NamedTuple}, tag::Base.RefValue{Int}, ctx = nothing)
     out = NamedTuple[]
     for stmt in body
         if stmt.kind == :for
             rep = cgen_gather_loop(stmt, tag[] + 1, ctx)
+            rep === nothing && ctx !== nothing && ctx.framed && (rep = cgen_gather_framed_loop(stmt, tag[] + 1, ctx))
             if rep === nothing
                 push!(out, merge(stmt, (body = cgen_gather_expand(stmt.body, tag, ctx),)))
             else
@@ -8271,13 +8900,30 @@ function cgen_gather_fold_stmts(R, G, tag::Int, scalars::Set{Symbol})
         end
         s.lhs isa Symbol && delete!(live, s.lhs)
         union!(live, intersect(cgen_read_vars(s.rhs), scalars))
+        s.lhs isa Expr && union!(live, intersect(cgen_read_vars(Expr(:tuple, s.lhs.args[2:end]...)), scalars))
         pushfirst!(kept, (kind = :assign, lhs = cgen_subst_expr(s.lhs, ren), rhs = cgen_subst_expr(s.rhs, ren)))
     end
     return kept
 end
 
 # the gather loop with `R` folded in, or nothing when the fold is not provably safe
-function cgen_gather_fold_pair(root, R, G, tag::Int; guard = nothing)
+function cgen_gather_fold_pair(root, R, G, tag::Int; guard = nothing, ctx = nothing)
+    # a gather loop over a framed grid takes the residual loop of an earlier framed gather loop that visits the same cells (the loops are in ctx.recs and ctx.folds)
+    if G.kind == :for && startswith(string(G.var), "__gf_") && G.step == 1
+        (ctx !== nothing && R.kind == :for && startswith(string(R.var), "__gr_")) || return nothing
+        cgen_gather_framed_fold_enabled() || return nothing
+        rc, fold = get(ctx.recs, R.var, nothing), get(ctx.folds, G.var, nothing)
+        (rc === nothing || fold === nothing) && return nothing
+        # a scalar of R that anything reads later would see a different value once R is folded
+        locals = setdiff(cgen_locally_assigned_scalars(R.body), Set([R.var]))
+        stale = isempty(locals) ? Set{Symbol}() : ii_escapes_nested(root, R.body, locals)
+        isempty(stale) || return nothing
+        r = fold(R, rc)
+        r === nothing && return nothing
+        fold_at, blk = r
+        guard === nothing || (blk = NamedTuple[(kind = :if, cond = guard, then = blk, els = NamedTuple[])])
+        return merge(G, (body = vcat(G.body[1:fold_at], blk, G.body[fold_at + 1:end]),))
+    end
     G.kind == :for && startswith(string(G.var), "__gj_") && G.step == 1 || return nothing
     info = cgen_gather_owned_loop(R)
     info === nothing && return nothing
@@ -8307,7 +8953,7 @@ end
 # A time loop `for t ...; G; ...; R; end` with G a gather loop and R a loop that only touches its own elements (the zeroing of the array G adds into) launches R once per
 # iteration. R at the end of iteration t is R at the start of iteration t + 1, so it joins G through the same fold as above, guarded by a flag that is 0 in the first iteration
 # (R did not run before it). R then runs once after the loop, if the loop ran at all. The fold needs R to read nothing the loop changes: no scalar the body assigns, not the loop variable.
-function cgen_gather_carry(root, S, tag::Int)
+function cgen_gather_carry(root, S, tag::Int, ctx = nothing)
     S.kind == :for && S.step isa Integer && S.step != 0 || return nothing
     length(S.body) >= 2 || return nothing
     G, R = S.body[1], S.body[end]
@@ -8325,7 +8971,7 @@ function cgen_gather_carry(root, S, tag::Int)
     isdisjoint(setdiff(syms, own), assigned) || return nothing
     zf = Symbol("__zf", tag)
     guard = Expr(:call, :>=, zf, 1)
-    fused = cgen_gather_fold_pair(root, R, G, tag; guard)
+    fused = cgen_gather_fold_pair(root, R, G, tag; guard, ctx)
     fused === nothing && return nothing
     flag = (kind = :assign, lhs = zf, rhs = Expr(:call, :min, Expr(:call, :abs, Expr(:call, :-, S.var, S.lo)), 1))
     loop = merge(S, (body = vcat(NamedTuple[flag, fused], S.body[2:end - 1]),))
@@ -8333,13 +8979,13 @@ function cgen_gather_carry(root, S, tag::Int)
     return NamedTuple[loop, ran]
 end
 
-function cgen_gather_fold_body(root, body::Vector{NamedTuple}, tag::Base.RefValue{Int})
+function cgen_gather_fold_body(root, body::Vector{NamedTuple}, tag::Base.RefValue{Int}, ctx = nothing)
     out = NamedTuple[]
     i = 1
     while i <= length(body)
         st = body[i]
         if st.kind == :for && i < length(body)
-            fused = cgen_gather_fold_pair(root, st, body[i + 1], tag[] + 1)
+            fused = cgen_gather_fold_pair(root, st, body[i + 1], tag[] + 1; ctx)
             if fused !== nothing
                 tag[] += 1
                 push!(out, merge(fused, (body = fused.body,)))
@@ -8348,9 +8994,9 @@ function cgen_gather_fold_body(root, body::Vector{NamedTuple}, tag::Base.RefValu
             end
         end
         if st.kind in (:for, :while)
-            push!(out, merge(st, (body = cgen_gather_fold_body(root, st.body, tag),)))
+            push!(out, merge(st, (body = cgen_gather_fold_body(root, st.body, tag, ctx),)))
         elseif st.kind == :if
-            push!(out, merge(st, (then = cgen_gather_fold_body(root, st.then, tag), els = cgen_gather_fold_body(root, st.els, tag))))
+            push!(out, merge(st, (then = cgen_gather_fold_body(root, st.then, tag, ctx), els = cgen_gather_fold_body(root, st.els, tag, ctx))))
         else
             push!(out, st)
         end
@@ -8360,19 +9006,19 @@ function cgen_gather_fold_body(root, body::Vector{NamedTuple}, tag::Base.RefValu
 end
 
 # the carry fold on every sequential loop of the body. A statement that does not change keeps its identity, which `ii_escapes_nested` needs to find it in `root`.
-function cgen_gather_carry_body(root, body::Vector{NamedTuple}, tag::Base.RefValue{Int})
+function cgen_gather_carry_body(root, body::Vector{NamedTuple}, tag::Base.RefValue{Int}, ctx = nothing)
     out = NamedTuple[]
     changed = false
     for st in body
         new = st
         if st.kind in (:for, :while)
-            nb = cgen_gather_carry_body(root, st.body, tag)
+            nb = cgen_gather_carry_body(root, st.body, tag, ctx)
             nb === st.body || (new = merge(st, (body = nb,)))
         elseif st.kind == :if
-            nt, ne = cgen_gather_carry_body(root, st.then, tag), cgen_gather_carry_body(root, st.els, tag)
+            nt, ne = cgen_gather_carry_body(root, st.then, tag, ctx), cgen_gather_carry_body(root, st.els, tag, ctx)
             (nt === st.then && ne === st.els) || (new = merge(st, (then = nt, els = ne)))
         end
-        rep = new.kind == :for ? cgen_gather_carry(root, new, tag[] + 1) : nothing
+        rep = new.kind == :for ? cgen_gather_carry(root, new, tag[] + 1, ctx) : nothing
         if rep === nothing
             push!(out, new)
             changed |= new !== st
@@ -8593,15 +9239,15 @@ function cgen_mod_reduce_body(body::Vector{NamedTuple}, env0::Dict{Symbol,Any})
 end
 
 # the ingested kernel with its scatter loops in gather form (see above). `level` 0 or false returns it unchanged, 1 is the gather form alone, 2 adds the zero-fold, 3 adds the periodic permutations,
-# the reset scalars and the range reduction of the periodic neighbour (2 is the v0.4.51 text)
+# the reset scalars and the range reduction of the periodic neighbour (2 is the v0.4.51 text), 4 the carry fold, 5 the horizontal fusion, 6 the loops over a framed grid (opt-in: `true` is 5, because on the V100 the multigrid adjoint is slower at n511 and n1023 and 1.6 to 4.3 % faster at n2047 with level 6)
 function cgen_gather_stencil(gk, level)
     lv = level === true ? 5 : level === false ? 0 : Int(level)
     g = gk
     if lv > 0
-        ctx = lv >= 3 ? (resets = cgen_gather_resets(gk.body), odefs = cgen_gather_outer_defs(gk.body)) : nothing
+        ctx = lv >= 3 ? (resets = cgen_gather_resets(gk.body), odefs = cgen_gather_outer_defs(gk.body), framed = lv >= 6, recs = Dict{Symbol,Any}(), folds = Dict{Symbol,Any}()) : nothing
         g = merge(gk, (body = cgen_gather_expand(gk.body, Ref(0), ctx),))
-        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0)),)))
-        lv >= 4 && (g = merge(g, (body = cgen_gather_carry_body(g.body, g.body, Ref(100)),)))
+        lv >= 2 && (g = merge(g, (body = cgen_gather_fold_body(g.body, g.body, Ref(0), ctx),)))
+        lv >= 4 && (g = merge(g, (body = cgen_gather_carry_body(g.body, g.body, Ref(100), ctx),)))
         lv >= 5 && (g = merge(g, (body = cgen_hfuse_body(g.body, g.body, Ref(200)),)))
     end
     lv >= 3 && cgen_mod_reduce_enabled() && (g = merge(g, (body = cgen_mod_reduce_body(g.body, Dict{Symbol,Any}()),)))
@@ -16549,10 +17195,10 @@ function cgen_cublas_plan(d, minwork::Int)
 end
 
 # The plan of a forward product whose sums go to a zero scratch array `scratch` at (t - 1) * N + o (descriptor `d` of cgen_contraction_kernel): the gemm adds the products into it.
-function cgen_cublas_forward_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0, batched::Bool = cgen_cublas_batched())
+function cgen_cublas_forward_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0, batched::Bool = cgen_cublas_batched(), prec::Type = Float64)
     (get(d, :accs, nothing) === nothing && get(d, :terms, nothing) === nothing && !get(d, :convk, false)) || return nothing
     isempty(get(d, :colpre, Any[])) || return nothing
-    get(d, :batchvar, nothing) === nothing || return batched ? cgen_cublas_batched_plan(d, scratch, minwork; beta) : nothing
+    get(d, :batchvar, nothing) === nothing || return batched ? cgen_cublas_batched_plan(d, scratch, minwork; beta, prec) : nothing
     get(d, :headcol, false) && return nothing
     (hasproperty(d.A, :idx) && !hasproperty(d.A, :segs) && !hasproperty(d.B, :segs) && d.rowbase == 1 && d.colbase == 1) || return nothing
     u, cv, v = d.rowvar, d.colvar, d.kvar
@@ -16584,10 +17230,13 @@ function cgen_cublas_operand_batched(arr::Symbol, off, rows, cols, sr, sc, sb, n
     return (ptr = Expr(:call, :pointer, arr, off), ld = ld, tr = tr, stride = sb, cond = cond)
 end
 
-# The plan of a batched forward product (the descriptor has a batch variable, for example the heads of an attention): one cublasDgemmStridedBatched call that writes the sums
+# The plan of a batched forward product (the descriptor has a batch variable, for example the heads of an attention): one strided-batched gemm call (the routine of `prec`) that writes the sums
 # into the zero or undefined scratch array `scratch` at the flat index of the output element. The call is raw, as the matrices of the heads are slices of a larger matrix
 # (leading dimension d3, stride dh) that a three-dimensional array cannot describe.
-function cgen_cublas_batched_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0)
+function cgen_cublas_batched_plan(d, scratch::Symbol, minwork::Int; beta::Float64 = 1.0, prec::Type = Float64)
+    # a precision without a strided-batched routine keeps the tiled kernel
+    rname = prec === Float64 ? :cublasDgemmStridedBatched : prec === Float32 ? :cublasSgemmStridedBatched : nothing
+    rname === nothing && return nothing
     (hasproperty(d.A, :idx) && !hasproperty(d.A, :segs) && !hasproperty(d.B, :segs) && d.rowbase == 1) || return nothing
     headcol = get(d, :headcol, false)
     (headcol || d.colbase == 1) || return nothing
@@ -16626,7 +17275,7 @@ function cgen_cublas_batched_plan(d, scratch::Symbol, minwork::Int; beta::Float6
     (oa === nothing || ob === nothing || oc === nothing) && return nothing
     cb(x) = Expr(:., Expr(:., :CUDA, QuoteNode(:CUBLAS)), QuoteNode(x))
     op(t) = cb(t ? :CUBLAS_OP_T : :CUBLAS_OP_N)
-    fn = cb(:cublasDgemmStridedBatched)
+    fn = cb(rname)
     handle = Expr(:call, cb(:handle))
     # the column-major product of the call: C(m x n) = op(A) op(B); with a row-major output the call computes the transpose, which swaps the operands
     first, second = swap ? (ob, oa) : (oa, ob)
@@ -16644,7 +17293,7 @@ function cgen_cublas_batched_plan(d, scratch::Symbol, minwork::Int; beta::Float6
 end
 
 # The stage of an adjoint kernel (built with the sum of the products alone)
-cgen_cublas_stage_plan(fst, minwork::Int; batched::Bool = cgen_cublas_batched()) = (fst.pure && length(fst.scratch) == 1) ? cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched) : nothing
+cgen_cublas_stage_plan(fst, minwork::Int; batched::Bool = cgen_cublas_batched(), prec::Type = Float64) = (fst.pure && length(fst.scratch) == 1) ? cgen_cublas_forward_plan(fst.desc, fst.scratch[1], minwork; batched, prec) : nothing
 
 # The plain kernel of a forward product with the loop replaced by `acc = acc + scratch[idx]`: the sum of the products comes from a gemm. One loop, one sum of one product.
 function cgen_cublas_forward(kdef, scratch::Symbol)
@@ -16701,7 +17350,7 @@ cgen_keep_forward() = get(ENV, "STADE_KEEP_FORWARD", "0") == "1"
 function cgen_cublas_signature(plan, scratch::Symbol)
     sub(e) = e === scratch ? :__SC : (e isa Expr ? Expr(e.head, Any[sub(x) for x in e.args]...) : e)
     c = plan.call
-    # gemm!: beta is the seventh element. cublasDgemmStridedBatched: beta is the fifteenth.
+    # gemm!: beta is the seventh element. The strided-batched gemm: beta is the fifteenth.
     (c isa Expr && c.head === :call && length(c.args) in (8, 19)) || return nothing
     bpos = length(c.args) == 8 ? 7 : 15
     return sub(Expr(:call, Any[c.args[i] for i in eachindex(c.args) if i != bpos]...))
@@ -16710,7 +17359,7 @@ end
 # Adds the contraction twin of every kernel that has one and wraps the launch statement: the twin when its condition holds, the statement as it was otherwise.
 # A forward product gets one tiled kernel. An adjoint product gets a kernel that stores the seeds in a scratch array (allocated by the host function) and one
 # tiled kernel per atomic statement.
-function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin::Int = cgen_contraction_min(), cublas::Int = 0, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather())
+function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin::Int = cgen_contraction_min(), cublas::Int = 0, keep_forward::Bool = cgen_keep_forward(), cublas_batched::Bool = cgen_cublas_batched(), conv_gather::Bool = cgen_conv_gather(), prec::Type = Float64)
     fwd = Dict{Symbol,Any}()
     nar = Dict{Symbol,Any}()
     rows = Dict{Symbol,Any}()
@@ -16727,7 +17376,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
             if cublas > 0 && get(d, :accs, nothing) === nothing
                 sc = Symbol("__cfs_", nm)
                 kf = cgen_cublas_forward(k, sc)
-                cpf = kf === nothing ? nothing : cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched)
+                cpf = kf === nothing ? nothing : cgen_cublas_forward_plan(d, sc, cublas; beta = 0.0, batched = cublas_batched, prec)
                 cpf === nothing || (fcub[nm] = (kdef = kf.kdef, name = kf.name, plan = cpf, scratch = sc, size = get(d, :batchvar, nothing) === nothing ? Expr(:call, :*, d.Mh, d.Nh) : Expr(:call, :*, Expr(:call, :*, d.Mh, d.Nh), d.Bh)))
             end
             # a single sum of an output 16 to 32 wide: a tile of 16 or 32 columns (a 64-wide tile wastes 50 to 75 percent of its products)
@@ -16764,7 +17413,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
         end
         for (nm, A) in adj
             (A.a.fstage === nothing || !once(nm) || length(A.a.fstage.scratch) != 1) && continue
-            sp = cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched)
+            sp = cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched, prec)
             sp === nothing && continue
             asig[nm] = cgen_cublas_signature(sp, A.a.fstage.scratch[1])
         end
@@ -16846,7 +17495,7 @@ function cgen_contraction_apply(host::Expr, kernels::Vector{Expr}, backend; cmin
                         # the probe stands in an operand array for each scratch array: the same element type and rank
                         fprobe = Expr(:call, A.fs.name, plain.args[2:end]..., (A.a.fstage.desc.A.arr for _ in fsc)...)
                         push!(cans, A.fs.can); push!(fitl, fits(A.fs, fprobe))
-                        sp = cublas > 0 ? cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched) : nothing
+                        sp = cublas > 0 ? cgen_cublas_stage_plan(A.a.fstage, cublas; batched = cublas_batched, prec) : nothing
                         stage = sp === nothing ? tiled(A.fs, fcall) : emit_if(sp.cond, Any[sp.call], Any[tiled(A.fs, fcall)])
                         if kept
                             # the forward gemm of the same product ran: its scratch array is the sum of the products, no zero fill and no second gemm
@@ -18341,6 +18990,7 @@ function val_generate_baseline(kernel, primal_expr::Expr;
                                 divisible_by::Union{Dict{Symbol,Int},Nothing} = nothing,
                                 int_pin::Union{Dict{Symbol,Int},Nothing} = nothing,
                                 float_range::Union{Dict{Symbol,Tuple{Float64,Float64}},Nothing} = nothing)
+    parse_check_reserved_names(primal_expr)
     divisible_by = divisible_by === nothing ? val_corpus_int_constraints(kernel.sig.name) : divisible_by
 # int_pin fixes the named integer arguments in every draw. int_lo and int_hi only bound a draw: the upper end is halved after each divergent
 # candidate, so a range that a kernel diverges on collapses to 1 (br_cg1d2 with 100 to 200 gave n = 1). A pinned argument is never narrowed.
@@ -19460,6 +20110,21 @@ function io_write_kernel_corpus_file(path::String, primal_exprs::Dict{Symbol,Exp
     return nothing
 end
 
+# The function definitions of a file, in file order (io_read_kernel_corpus returns a Dict, which keeps no order).
+function io_read_function_exprs(path::String)
+    parsed = Meta.parseall(read(path, String))
+    defs = Expr[e for e in parsed.args if e isa Expr && e.head == :function]
+    isempty(defs) && error("expected at least one function definition in $path, found 0")
+    return defs
+end
+
+function io_write_function_exprs(path::String, exprs::Vector{Expr})
+    open(path, "w") do f
+        write(f, join([io_expr_to_source(e) for e in exprs], "\n"))
+    end
+    return nothing
+end
+
 io_path_exists(path::String) = isfile(path)
 
 # flat writer for the cgen_/jgen_ GPU-porting entry points (stade_gpu_file
@@ -19602,6 +20267,7 @@ end
 function stade_tangent(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
                         dependents::Union{Vector{Symbol},Nothing}=nothing,
                         keep_push_pop::Bool=true, fuse_ii_loops::Bool=false)
+    parse_check_reserved_names(expr)
     # Both kwargs accepted, documented, and otherwise ignored -- tgen_* never emits push!/pop!
     # at all (every active statement gets a shadow line directly, no stacks), so there's nothing
     # for either keep_push_pop's storage strategy or fuse_ii_loops' fusion to apply to. Pure
@@ -20515,6 +21181,7 @@ end
 function stade_adjoint(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
                         dependents::Union{Vector{Symbol},Nothing}=nothing,
                         keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true, checkpoint::Bool=false)
+    parse_check_reserved_names(expr)
     if checkpoint
         ck = agen_ckpt_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, primal_outputs, independents, dependents)
         ck === nothing || return ck
@@ -20528,6 +21195,7 @@ end
 # the generated code with the loop as executed, or that needs the exact dot-product identity with the tangent, asks for this one.
 function agen_adjoint_unrolled(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing,
                                keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, primal_outputs::Bool=true)
+    parse_check_reserved_names(expr)
     return stade_adjoint_(expr, independents, dependents, keep_push_pop, fuse_ii_loops, primal_outputs, false)
 end
 
@@ -20566,6 +21234,31 @@ function agen_fp_scan!(e, d::Int, inloop::Bool, red::Set{Symbol}, calls::Set{Sym
     return nothing
 end
 
+# a loop of the body whose header reads a scalar that the body assigns (`m = n`, then `for i = 2:m + 1`, then `m = m - 1`): the sizes of the tape then come from tier-B tables
+# indexed by the iteration counter of the solve loop, and the one-slot tape cuts them to one entry
+function agen_fp_bound_assigned(th)
+    asg = Set{Symbol}()
+    function collect!(e)
+        e isa Expr || return nothing
+        e.head === :(=) && e.args[1] isa Symbol && push!(asg, e.args[1])
+        foreach(collect!, e.args)
+        return nothing
+    end
+    collect!(th)
+    hit = Ref(false)
+    function walk!(e)
+        e isa Expr || return nothing
+        if e.head === :for && e.args[1] isa Expr && e.args[1].head === :(=)
+            hs = Set{Symbol}(); agen_split_syms!(e.args[1].args[2], hs)
+            isempty(intersect(hs, asg)) || (hit[] = true)
+        end
+        foreach(walk!, e.args)
+        return nothing
+    end
+    walk!(th)
+    return hit[]
+end
+
 function agen_fp_divides_by!(e, red::Set{Symbol}, hit::Ref{Bool})
     e isa Expr || return nothing
     if e.head === :call && e.args[1] === :/ && length(e.args) == 3
@@ -20589,7 +21282,7 @@ function agen_fp_features(det)
     end
     hit = Ref(false); agen_fp_divides_by!(th, red, hit)
     used = Set{Symbol}(); agen_split_syms!(th, used)
-    return (depth = depth[], inner_if = inner_if[], div_by_reduction = hit[], literal_tol = det.tol isa Number, calls = calls, cap_in_body = det.hi isa Symbol && det.hi in used)
+    return (depth = depth[], inner_if = inner_if[], div_by_reduction = hit[], literal_tol = det.tol isa Number, calls = calls, cap_in_body = det.hi isa Symbol && det.hi in used, bound_assigned = agen_fp_bound_assigned(th))
 end
 
 # ---- the enclosing nest of a solve loop ----
@@ -20698,12 +21391,13 @@ end
 
 # Why the fixed-point path does not apply to a detected loop: the reasons, empty when it applies. The path is a whitelist: a loop is accepted only when every
 # feature it shows is one a validated corpus kernel shows (Newton and cosine on a scalar, Jacobi and Gauss-Seidel and tanh sweeps on arrays, a mixed state,
-# a 3-level multigrid). A feature none of them shows is a reason, so a new shape stays on the unrolled adjoint until a corpus kernel validates it.
+# a 3-level multigrid, solves whose body nests 3 and 4 loops). A feature none of them shows is a reason, so a new shape stays on the unrolled adjoint until a corpus kernel validates it.
 function agen_fp_refusal(det)
     f = agen_fp_features(det)
     why = String[]
     f.div_by_reduction && push!(why, "the body divides by a value computed from a reduction (a Krylov or normalised iteration has no validated case)")
-    f.depth > 2 && push!(why, "the body nests loops deeper than 2")
+    f.depth > 4 && push!(why, "the body nests loops deeper than 4")
+    f.bound_assigned && push!(why, "a loop bound is assigned inside the body (the one-slot tape cannot size the tables of such a bound: assign the bound once before the solve loop)")
     f.inner_if && push!(why, "the body holds an if")
     f.literal_tol && push!(why, "the tolerance is a literal")
     f.cap_in_body && push!(why, "the body reads the loop's cap `$(det.hi)` (the one-slot tape sizes every stack by the cap, an inner bound that uses it would be sized wrongly)")
@@ -20781,6 +21475,7 @@ end
 function stade_hvp(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing,
                     dependents::Union{Vector{Symbol},Nothing}=nothing,
                     keep_push_pop::Bool=true, fuse_ii_loops::Bool=false, checkpoint::Bool=false)
+    parse_check_reserved_names(expr)
     if checkpoint
         ck = agen_ckpt_adjoint_or_nothing(expr, keep_push_pop, fuse_ii_loops, true, independents, dependents; hvp = true)
         if ck !== nothing
@@ -20795,6 +21490,7 @@ end
 # The HVP that differentiates every forward iteration, whatever the loops of the kernel: stade_hvp without the choice of the fixed-point reverse.
 function agen_hvp_unrolled(expr::Expr; independents::Union{Vector{Symbol},Nothing}=nothing, dependents::Union{Vector{Symbol},Nothing}=nothing,
                            keep_push_pop::Bool=true, fuse_ii_loops::Bool=false)
+    parse_check_reserved_names(expr)
     return stade_hvp_(expr, independents, dependents, keep_push_pop, fuse_ii_loops)
 end
 
@@ -20838,6 +21534,51 @@ function stade_hvp_(expr::Expr, independents, dependents, keep_push_pop::Bool, f
     (hvp_expr, initstacks_expr) = agen_finalize_stacks(hvp_expr, initstacks_expr, snapshot_plan, ii_plan; is_hvp = true,
                                                          force = !keep_push_pop)
     return (hvp = hvp_expr, initstacks = initstacks_expr)
+end
+
+# Renames the names of a kernel that a second pass of STADE would take for its own: every name that starts with `__` (the temporaries STADE builds) and every
+# float variable that is the shadow of another one (its primal name plus b, d or bd). Use it on STADE output before that output goes back into stade_tangent,
+# stade_adjoint or stade_hvp, for example to differentiate a tangent kernel again. A renamed name is the old name without its leading `_`, then `_` and the
+# tag (`__cse_0` becomes `cse_0_p1` for the tag `p1`, `b1d` becomes `b1d_p1`), so no renamed name is the shadow of another. Names that do not clash are not
+# touched, and a kernel without a clash comes back unchanged. The tag takes letters and digits, starts with a letter and ends with a digit: a tag that ended in
+# b or d could make a new name the shadow of another. Arguments are renamed too and keep their position, so a caller that passes the arguments by position is not
+# affected. The function name is not renamed. Returns the new function and the map from old names to new names.
+function stade_freeze_names(expr::Expr, tag::AbstractString)
+    occursin(r"^[A-Za-z][A-Za-z0-9]*[0-9]$", tag) ||
+        error("stade_freeze_names: the tag `$(tag)` must hold letters and digits only, start with a letter and end with a digit")
+    expr.head == :function || error("stade_freeze_names: expected a `function ... end` definition, got Expr(:$(expr.head), ...)")
+    name, args = parse_signature(expr.args[1])
+    kinds = shape_infer((name = name, args = args), parse_statements(parse_strip_lines(expr.args[2])))
+    floats = Set(v for (v, k) in kinds if k in (:scalar_float, :array_float))
+    used = inl_symbols!(Set{Symbol}(), expr)
+    clash = Set{Symbol}(v for v in used if startswith(string(v), "__"))
+    for v in floats, suffix in ("b", "d", "bd")
+        w = Symbol(string(v), suffix)
+        w in floats && push!(clash, w)
+    end
+    renames = Dict{Symbol,Symbol}()
+    for v in sort!(collect(clash); by = string)
+        new_name = Symbol(lstrip(string(v), '_') * "_" * tag)
+        while new_name in used
+            new_name = Symbol(string(new_name) * "_")
+        end
+        push!(used, new_name)
+        renames[v] = new_name
+    end
+    isempty(renames) && return (expr = expr, renames = renames)
+    frozen = inl_substitute_expr(expr, renames)
+    parse_check_reserved_names(frozen)
+    kinds2 = shape_infer((name = name, args = Symbol[get(renames, a, a) for a in args]), parse_statements(parse_strip_lines(frozen.args[2])))
+    parse_check_shadow_names(name, kinds2)
+    return (expr = frozen, renames = renames)
+end
+
+# File form: every function of the file is frozen on its own with the same tag, in file order. The file keeps the function names.
+function stade_freeze_names_file(in_path::String, out_path::String, tag::AbstractString)
+    exprs = io_read_function_exprs(in_path)
+    frozen = Expr[stade_freeze_names(e, tag).expr for e in exprs]
+    io_write_function_exprs(out_path, frozen)
+    return out_path
 end
 
 # Reads any number of kernels from one file (a lone kernel, or a corpus that call each other),
@@ -22066,7 +22807,7 @@ function stade_gpu(expr::Expr, backend; precision::Union{Nothing, Type{<:Abstrac
     backend.kernel_tag == "cuda" && skip_empty && ((host, kernels, empty_launches) = cgen_skip_empty(host, kernels, backend))
     fresh = Symbol[]
     backend.kernel_tag == "cuda" && fresh_gradient && ((host, kernels, fresh) = cgen_fresh_gradient(host, kernels, backend))
-    backend.kernel_tag == "cuda" && contraction >= 1 && ((host, kernels) = cgen_contraction_apply(host, kernels, backend; cmin = Int(contraction), cublas = Int(cublas), keep_forward, cublas_batched, conv_gather = conv_gather && p === Float64))
+    backend.kernel_tag == "cuda" && contraction >= 1 && ((host, kernels) = cgen_contraction_apply(host, kernels, backend; cmin = Int(contraction), cublas = Int(cublas), keep_forward, cublas_batched, conv_gather = conv_gather && p === Float64, prec = p))
     backend.kernel_tag == "cuda" && split_reduce >= 2 && ((host, kernels) = cgen_split_apply(host, kernels, Int(split_reduce), backend; min_inner = Int(split_min_inner), max_out = Int(split_max_out), gather = Int(split_gather), fallback = Int(split_fallback), coalesce = split_coalesce))
     backend.kernel_tag == "cuda" && row_block >= 1 && ((host, kernels) = cgen_rowblock_apply(host, kernels, backend; minN = Int(row_block)))
     backend.kernel_tag == "cuda" && col_block >= 1 && ((host, kernels) = cgen_colblock_apply(host, kernels, backend; minN = Int(col_block)))
