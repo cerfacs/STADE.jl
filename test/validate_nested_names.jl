@@ -72,7 +72,7 @@ function validate_nested_names(; sabotage::Bool = true, strict_refusal::Bool = t
     # 2. u_x and u_xx against finite differences of the primal
     Random.seed!(11)
     nc = 5
-    x = vcat(2 .* rand(nc) .- 1, zeros(3)); w = randn(8); b = randn(8) .* 0.3
+    x = vcat(2 .* rand(nc) .- 1, zeros(3)); w = STADE.val_randn(8); b = STADE.val_randn(8) .* 0.3
     prim(xv) = nd_run(primal, Dict(:x => xv, :w => w, :b => b), nc)[:u][1:nc]
     h = 1e-4
     xp = copy(x); xp[1:nc] .+= h; xm = copy(x); xm[1:nc] .-= h

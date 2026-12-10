@@ -401,10 +401,13 @@ function adj_unit_checks()
         # a tall and narrow product (the rows of a graph, 16 columns, inner length 16): the weight gradient has 1 tile and sums over 4000 rows. With split-K it runs 31 blocks and the twin is 3.3 times faster than the plain kernel on the V100 (SK04), so the group runs at the default. At 1500 rows the pieces are 11 blocks, below a quarter of the tile count of the layout, and the plain kernel (equal speed) stays.
         targs = adj_args(1; m = 4000, n = 16, k = 16); sargs = adj_args(1; m = 1500, n = 16, k = 16)
         check(count(adj_is_twin, con_run(src, entry, targs, 256).launched) == 2 && count(adj_is_twin, con_run(src, entry, sargs, 256).launched) == 0 && count(adj_is_twin, con_run(src, entry, sargs, 16).launched) == 2, "$name: a tall and narrow product runs at 256 from 4000 rows (split sum) and not at 1500, and runs at 16")
-        # the seed kernel keeps a bias gradient summed over all rows (an atomic add that is not a twin statement). The plain kernel handles it with the split-reduce form and the seed kernel does not
-        # (mpnn_gather, V100: 3.4 ms against 1.5 ms), so such a group keeps the gate that counts tiles: the same 4000 x 16 x 16 product takes the plain kernel at 256 and runs at 16
+        # a bias gradient summed over all rows stays an atomic add in the seed kernel. Since v0.10.0 the group counts the split blocks like any other group (the seed kernel has a block-private
+        # variant, test/validate_seed_private.jl, and the flow-matching weight gradients gain a factor of 10 on the V100), so the same 4000 x 16 x 16 product runs the twins at 256 and at 16.
+        # STADE_TILE_GATE=0 restores the rule of v0.9.x: the plain kernel at 256 (test/validate_contraction_gate.jl has the full set of cases).
         bsrc = adj_src(post = "bb[o] = bb[o] + gs")
-        check(count(adj_is_twin, con_run(bsrc, entry, targs, 256).launched) == 0 && count(adj_is_twin, con_run(bsrc, entry, targs, 16).launched) == 2, "$name: with a bias gradient in the seed kernel the 4000 x 16 x 16 product keeps the tile-count gate (plain at 256, twins at 16)")
+        check(count(adj_is_twin, con_run(bsrc, entry, targs, 256).launched) == 2 && count(adj_is_twin, con_run(bsrc, entry, targs, 16).launched) == 2 &&
+              withenv("STADE_TILE_GATE" => "0") do; count(adj_is_twin, con_run(bsrc, entry, targs, 256).launched) == 0 && count(adj_is_twin, con_run(bsrc, entry, targs, 16).launched) == 2; end,
+              "$name: with a bias gradient in the seed kernel the 4000 x 16 x 16 product runs the twins at 256 and at 16 (STADE_TILE_GATE=0: plain at 256, twins at 16)")
         # no twin has the block count of its layout and each has at least a quarter of it (contraction 64, 64 rows, 200 columns, inner length 64: the input gradient wants 2 blocks and has 1, the weight gradient wants 16 and has 4, a quarter is 1 and 4): the group takes the plain kernel; at contraction 1 every twin wants its blocks
         wargs = adj_args(1; m = 64, n = 200, k = 64)
         check(count(adj_is_twin, con_run(src, entry, wargs, 64).launched) == 0 && count(adj_is_twin, con_run(src, entry, wargs, 1).launched) == 2, "$name: a group in which no twin has the block count of its layout, each with at least a quarter of it, takes the plain kernel (contraction 64) and runs at 1")
@@ -478,7 +481,7 @@ function validate_adjoint_contraction(; phases = (:units, :sabotage), slice = 1:
         check(ok, msg) = (println(rpad(ok ? "ok" : "FAIL", 6), msg); ok || (bad += 1))
         text = read(joinpath(abspath(joinpath(@__DIR__, "..")), "src", "STADE.jl"), String)
         cases = [
-            ("a group with residual atomic adds is gated by blocks", "ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = isempty(resid) || a.conv)", "ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = true)"),
+            ("a group with residual atomic adds counts the split blocks", "ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = cgen_contraction_gate(resid, a.conv))", "ts = [cgen_contraction_emit(d2; cmin, sk = true, gate = isempty(resid) || a.conv)"),
             ("the blocks of a split sum are not counted by the launch test", "        splitk && gate && (tiles = call(:*, tiles, cgen_contraction_splits(d.Mh, d.Nh, d.Kh, TN)))\n", ""),
             ("a loop with a plain store is chosen as the loop of adds", " && all(st -> cgen_atomic_site(st) !== nothing || cgen_split_is_scalar(st), l.body)), rest)", "), rest)"),
             ("the thread index may be offset", " && first_st.args[2] == :(1 + (__tid - 1))\n        X = n_iter", "\n        X = n_iter"),
@@ -537,8 +540,8 @@ function validate_adjoint_contraction(; phases = (:units, :sabotage), slice = 1:
             ("the second right tile is not loaded", "        for (q0, opd) in enumerate(blist)\n            q0 -= 1\n            for q in 0:(TN * TK ÷ 256) - 1\n                r =", "        for (q0, opd) in enumerate(blist[1:1])\n            q0 -= 1\n            for q in 0:(TN * TK ÷ 256) - 1\n                r ="),
             ("the products of the second term are not added", "foldl(cadd, prods)", "prods[1]"),
             ("the second term shares the tile of the first", "offq(e, q0) = q0 == 0 ? e : cadd(q0 * TS, e)", "offq(e, q0) = e"),
-            ("the tile memory is sized for one term", "call(:CuDynamicSharedArray, :Float64, nt * TS)", "call(:CuDynamicSharedArray, :Float64, TS)"),
-            ("the launch asks for the memory of one term", "shmem = 8 * nt * TS)", "shmem = 8 * TS)"),
+            ("the tile memory is sized for one term", "call(:CuDynamicSharedArray, :Float64, nt * TS + gtab)", "call(:CuDynamicSharedArray, :Float64, TS + gtab)"),
+            ("the launch asks for the memory of one term", "shmem = 8 * (nt * TS + gtab))", "shmem = 8 * (TS + gtab))"),
             ("the probe of the register limit is not built", "probe = Expr(:call, t.name, plain.args[2:end]..., (d.target for _ in d.scratch)...)", "probe = Expr(:call, t.name, plain.args[2:end]..., (:__ct_g for _ in d.scratch)...)"),
             ("the stage store goes to the wrong element", "Expr(:(=), Expr(:ref, fnames[k], idxv), sf[k][1])", "Expr(:(=), Expr(:ref, fnames[k], 1), sf[k][1])"),
             ("the stage is read from the wrong element", ": Expr(:ref, fstage.scratch[k], idxv)) for k in eachindex(fstage.accs)]", ": Expr(:ref, fstage.scratch[k], 1)) for k in eachindex(fstage.accs)]"),
@@ -550,8 +553,8 @@ function validate_adjoint_contraction(; phases = (:units, :sabotage), slice = 1:
             ("a group needs every twin to want the tiles", "foldl((a, b) -> Expr(:||, a, b), wants)", "foldl((a, b) -> Expr(:&&, a, b), wants)"),
             ("a group runs when no twin wants the tiles", "isempty(wants) || (cond = Expr(:&&, cond, foldl((a, b) -> ", "true || (cond = Expr(:&&, cond, foldl((a, b) -> "),
             ("a twin does not need a quarter of the tiles", "t.okt === nothing || push!(oks, t.okt); ", ""),
-            ("the twin needs all the tiles, not a quarter", "cld(cgen_contraction_tiles(d, cmin; area = TM * TN), 4)", "cld(cgen_contraction_tiles(d, cmin; area = TM * TN), 1)"),
-            ("the twin needs a sixteenth of the tiles", "cld(cgen_contraction_tiles(d, cmin; area = TM * TN), 4)", "cld(cgen_contraction_tiles(d, cmin; area = TM * TN), 16)"),
+            ("the twin needs all the tiles, not a quarter", "cld(cgen_contraction_tiles(d0, cmin; area = TM * TN), 4)", "cld(cgen_contraction_tiles(d0, cmin; area = TM * TN), 1)"),
+            ("the twin needs a sixteenth of the tiles", "cld(cgen_contraction_tiles(d0, cmin; area = TM * TN), 4)", "cld(cgen_contraction_tiles(d0, cmin; area = TM * TN), 16)"),
             ("the two sums of the stage share a scratch array", "fnames = Symbol[k == 1 ? :__cf_s : Symbol(\"__cf_s\", k) for k in 1:length(sf)]", "fnames = Symbol[:__cf_s for k in 1:length(sf)]"),
             ("the first kernel reads only the first sum from the stage", "for k in eachindex(fstage.accs)]", "for k in 1:1]"),
             ("the second scratch array of the stage is not allocated", "                        for sc in fsc\n", "                        for sc in fsc[1:1]\n"),

@@ -129,6 +129,7 @@ function validate_offload(dir::String = joinpath(@__DIR__, "val-corpus"))
     # they overwrite, so every loop stays on the host. Each HVP matches its adjoint.
         "nest_if" => 0, "nest_if_scalar" => 6, "if_scalar_then_if" => 3, "if_scalar_then_loop_if" => 3, "retire_in_if" => 5,
         "framed_jacobi2d" => 3, "framed_jacobi3d" => 3, "inplace_stencil_if" => 6, "if_top_scalar" => 0, "if_top_two" => 0, "if_in_outer_loop" => 1, "early_stage_offset" => 13,
+        "fm_loss" => 0,
         "relu_field" => 0, "richardson_substep" => 7, "stencil_loss" => 0,
         "sumsq_shifted" => 0, "transformer" => 22, "ttgc" => 6,
         "two_field_loss" => 0, "unet" => 0, "weightedsumsq" => 0,

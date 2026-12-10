@@ -203,7 +203,7 @@ function cb_mutants()
     k = deepcopy(base)
     blk = k.args[2].args
     pos = findfirst(s -> s isa Expr && STADE.cgen_atomic_site(s) !== nothing, blk)
-    blk[pos] = STADE.cgen_atomic_rebuild(Expr(:call, blk[pos].args[1], blk[pos].args[2], 1, blk[pos].args[4]), blk[pos].args[4])
+    blk[pos] = STADE.cgen_atomic_rebuild2(blk[pos], 1, STADE.cgen_atomic_site(blk[pos]).val)
     push!(out, ("the accumulated element is a fixed one", k))
     k = deepcopy(base)
     blk = k.args[2].args

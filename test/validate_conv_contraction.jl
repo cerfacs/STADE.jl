@@ -219,7 +219,7 @@ function validate_conv_contraction(; phases = (:units, :end, :sabotage), slice =
         cases = [
             ("loops of both directions may be flattened", "    any(l -> l.rev, loops) && !all(l -> l.rev, loops) && return nothing\n", ""),
             ("the body of a flattened nest is not tested", "    all(ok, body) || return nothing\n", ""),
-            ("a reversed loop decodes as a forward one", "loops[j].rev ? Expr(:call, :-, loops[j].hi, q) : Expr(:call, :+, q, 1)", "Expr(:call, :+, q, 1)"),
+            ("a reversed loop decodes as a forward one", "push!(dec, Expr(:(=), loops[j].var, loops[j].rev ? Expr(:call, :-, loops[j].hi, q) : Expr(:call, :+, q, 1)))", "push!(dec, Expr(:(=), loops[j].var, Expr(:call, :+, q, 1)))"),
             ("an inner loop decodes without the modulus", "        j > 1 && (q = Expr(:call, :mod, q, loops[j].hi))\n", ""),
             ("a reversed loop may stop above 1", "length(rng.args) == 4 && rng.args[3] == -1 && rng.args[4] == 1", "length(rng.args) == 4 && rng.args[3] == -1"),
             ("a forward loop may start above 1", "if length(rng.args) == 3 && rng.args[2] == 1\n", "if length(rng.args) == 3\n"),

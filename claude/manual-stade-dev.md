@@ -2082,6 +2082,34 @@ atomic macro, an `allowscalar` macro, a source preamble, a default
 precision, and a precision lock with its reason. Adding a fourth
 launch-macro vendor means writing one such function and nothing else.
 
+### Route gate and private seed kernel (v0.10.0)
+
+**The problem.** The flow-matching loss (`benchmarks/flow_matching`) has 128 x 128 weight gradients. Each one has 4 output tiles and a sum of 65536 rows. STADE took the plain atomic kernel for them. Each kernel took 39 ms. The adjoint took 85.9 ms and the loss took 2 ms.
+
+**The cause.** The twin route (tile kernels, or cuBLAS) runs when `tiles` reaches a quarter of the tile count that the layout wants (`okt`). `cgen_contraction_emit` multiplies `tiles` by the split of the sum (`cgen_contraction_splits`) only when `gate = true`. Until v0.9.x the call sites set `gate = isempty(resid) || a.conv`. A group with a residual atomic add in its seed kernel (a bias gradient) had `gate = false`. The comment at the call site gave the reason: the seed kernel had no split-reduce form for these atomic adds (mpnn_gather 3.4 ms against 1.5 ms).
+
+**The rule.** `cgen_contraction_gate(resid, conv)` is the one function that both call sites use (`cgen_contraction_apply` for CUDA and `jgen_contraction_apply` for JACC). By default it returns `true` for every group, so every group counts the split. `STADE_TILE_GATE=0` restores the rule of v0.9.x. The tile counts and the 240-block target are V100 values. The switch lets you compare the two rules on another GPU model.
+
+**The private seed kernel.** The seed kernel `<name>_a!` of a group now has a variant `<name>_a_p!` (CUDA, `shared_private = true`). It adds each small bias array in shared memory by block and adds the block result to the global array once. The helper `cgen_seed_launch_stmts` writes the launch. It uses the same host test as the plain kernels (`cgen_private_host_test`): the arrays fit in 8192 bytes, the launch has at least 32 threads for each element, and a straight-line array has 4 threads for each element in a block of 256. If a test fails, the host launches the old seed kernel. JACC has no shared memory, so its seed kernel does not change.
+
+**Measured on the V100** (`benchmarks/contraction_gate/results`, `benchmarks/flow_matching/README.md`):
+
+| Test | Old rule | New rule |
+|---|---|---|
+| fm_loss adjoint, nb=65536, n_h=128 | 85.93 ms | 12.94 ms |
+| fm_loss adjoint, nb=32768, n_h=256 | 14.70 ms | 12.30 ms |
+| mpnn_gather 1e5 | 2.73 ms | 2.79 ms |
+| mpnn_gather 1e6 | 26.97 ms | 25.53 ms |
+| transformer_block (3 sizes) | no change | no change |
+
+Without the private seed kernel, the new rule made mpnn_gather 1.8 times slower at 1e5 (4.94 ms, PF20). The private seed kernel is the part that keeps it at the old time.
+
+**The cuBLAS error is not in STADE.** `CUBLAS_STATUS_NOT_INITIALIZED` on shapes such as 18 rows and a 65536-long sum comes from `libcublasLt.so.12` in the system path `/softs/nvidia/hpc_sdk/.../math_libs/lib64`, which the job `LD_LIBRARY_PATH` lists. The probe `benchmarks/contraction_gate/cublas_probe.jl` (PF21) passes all shapes when these entries are removed. The kit option `build_job.py --clean-ld` removes them for the runs of a job. The permanent fix is in `cluster_env.sh`.
+
+**Byte identity.** With the default rule, the generated text of 2466 corpus sections (adjoint, adjoint with fusion, HVP; CUDA and JACC) changes only where a seed kernel or a gate changes: `transformer.jl` (CUDA, private seed kernels) and the new corpus kernel `fm_loss.jl`. With `STADE_TILE_GATE=0` the text of v0.9.x returns, except for the private seed kernels.
+
+**Tests.** `julia test/validate_seed_private.jl` (the private seed kernel: cases that must and must not privatize, and three launch guards with sabotage). `julia test/validate_contraction_gate.jl` (the route cases for both backends, the rule, and three sabotage cases). The CPU shim `test/ownership_shim.jl` now runs a launch with dynamic shared memory as a block of threads, honours byte offsets of shared arrays and has an atomic add on shared memory.
+
 ## IV.16 `jgen_*` — JACC codegen
 
 JACC.jl is not a `gpu_backend` value. Its programming model differs: a
@@ -3088,6 +3116,8 @@ julia validate_int_state.jl              # integer-state restores: values, refus
 julia fuzz_int_state.jl 1 300            # differential fuzzer for integer-state kernels
 julia validate_jacc_split.jl             # JACC split twin: units, coalesced layout, launch spec, fallback, with sabotage, no GPU needed
 julia validate_jacc_warp.jl              # JACC warp atomics: structure over the corpus, with sabotage, no GPU needed
+julia validate_contraction_gate.jl         # route gate of adjoint contraction groups: CUDA and JACC cases, rule, 3 sabotage cases (v0.10.0)
+julia validate_seed_private.jl             # block-private seed kernel of adjoint contraction groups (v0.10.0)
 julia validate_jacc_contraction.jl        # JACC contraction tile twin: units, launch geometry, argument limit, 25 sabotage cases, no GPU needed
 julia validate_jacc_dead_pops.jl         # JACC dead stores and tile fill: units, file driver, fill gate, 8 sabotage cases, no GPU needed
 julia sab_phase_map.jl OUT.tsv LOG...    # rebuild test/sabotage_phases.tsv from a SAB_MAP=1 SAB_NOFF=1 sabotage run (v0.4.74)

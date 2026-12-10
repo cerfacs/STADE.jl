@@ -52,6 +52,8 @@ function validate_jacc_warp(dir::String = joinpath(@__DIR__, "val-corpus"); only
                 gate_ok = true
                 for k in on.kernels
                     k.head === :function || continue
+                    # a tile kernel keeps its plain atomics on purpose: stade_jacc leaves it out of the warp pass (nothing to merge in shared memory)
+                    STADE.jgen_contraction_tile_kernel(k) && continue
                     cls = STADE.jgen_warp_classes(k)
                     function walk(x)
                         x isa Expr || return

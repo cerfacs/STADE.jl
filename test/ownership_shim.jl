@@ -102,6 +102,13 @@ function atomic_add!(a::TArray, v, idx::Integer...)
     return nothing
 end
 
+# an atomic add on the block's shared memory is a plain Float64 vector: the block's threads run one at a time, so a plain add is exact
+function atomic_add!(a::AbstractVector{Float64}, v, idx::Integer...)
+    li = LinearIndices(a)[idx...]
+    a[li] += v
+    return nothing
+end
+
 macro atomic(ex)
     (ex isa Expr && ex.head == :(+=) && ex.args[1] isa Expr && ex.args[1].head == :ref) ||
         error("CUDA shim: only `CUDA.@atomic a[i...] += v` is implemented, got: $(ex)")
@@ -122,9 +129,11 @@ blockDim() = (x = ST.bdim,)
 # Shared memory and the block barrier exist only inside a launch with a two-dimensional block, where each thread of a block is a task and
 # sync_threads hands control back to the scheduler. Two accesses conflict when the threads differ and either the blocks differ or no barrier
 # separates them.
+# The offset is in bytes, as in CUDA.jl. The shim stores every shared array as Float64, so an offset of 8 bytes is one element.
 function CuDynamicSharedArray(::Type, n::Integer, off::Integer = 0)
-    off + n <= length(ST.shared) || error("CUDA shim: shared array of $n elements does not fit the $(length(ST.shared)) the launch asked for")
-    return ST.shared
+    first = off ÷ 8
+    first + n <= length(ST.shared) || error("CUDA shim: shared array of $n elements at byte offset $off does not fit the $(length(ST.shared)) elements the launch asked for")
+    return view(ST.shared, first + 1:first + n)
 end
 function sync_threads()
     ST.chans === nothing && error("CUDA shim: sync_threads outside a launch with a two-dimensional block")
@@ -291,7 +300,8 @@ function analyze_detail(f, args)
     return nothing
 end
 
-launch(f, args::Tuple, th::Integer, bl::Integer, sh::Integer) = launch_1d(f, args, th, bl)
+# a launch that asks for shared memory runs as a block of th x 1 threads, so the barrier and the shared array work
+launch(f, args::Tuple, th::Integer, bl::Integer, sh::Integer) = sh > 0 ? launch(f, args, (th, 1), bl, sh) : launch_1d(f, args, th, bl)
 
 function launch_1d(f, args::Tuple, th::Integer, bl::Integer)
     JSHIFT[] = 0
