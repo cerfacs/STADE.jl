@@ -853,10 +853,16 @@ such a name is taken for a temporary. Measured before the guard: `__cse_0`
 and `__oldb_0` gave a wrong derivative with no message, and `__icse_0`,
 `__hcse_0` and `__ihcse_0` gave an undefined-variable error at run time.
 `parse_check_reserved_names(expr)` refuses every name that starts with `__`.
-The one exception is the exact form `__inl_<callee>_<site>_<i>` that the
+The one exception is the form `__inl_<callee>_<site>_<i>` that the
 inliner builds, because the `_file` functions inline first and pass the
-inlined kernel on. The rule is one prefix, not a list, so a new family needs
-no change.
+inlined kernel on. When the kernel that holds such a temporary is inlined in
+turn, `inl_rename_map` renames the temporary like any other local. It gets
+`_<callee>_c<site>` (and one more `_` for each name that was taken), one
+suffix for each level of nesting. The exception covers that form too
+(`__inl_inner_1_3_middle_c1`). Before v0.10.1 it did not, and a call with an
+expression or literal argument inside a nested kernel was refused with a
+message about a name that the user did not write. The rule is one prefix,
+not a list, so a new family needs no change.
 
 The check is **not** in `parse_kernel`. The GPU stages and the validators read
 STADE's own output through `parse_kernel`, and that output holds these names

@@ -542,8 +542,10 @@ end
 # STADE builds names that start with `__`: `__cse_N`, `__icse_N`, `__hcse_N`, `__ihcse_N`, `__oldb_N`, `__bnd_N` and more. Each generator numbers its own
 # from 0, and the common-subexpression pass finds its own temporaries by prefix. A source variable with such a name is taken for a temporary, and the
 # derivative comes out wrong or names an undefined variable, with no message about the name. The one family that exists before the generators run is the
-# inliner's `__inl_<callee>_<site>_<i>`: the file functions inline first and pass the inlined kernel on, so that exact form is allowed.
-parse_is_reserved_name(s) = s isa Symbol && startswith(string(s), "__") && !occursin(r"^__inl_.+_[0-9]+_[0-9]+$", string(s))
+# inliner's `__inl_<callee>_<site>_<i>`: the file functions inline first and pass the inlined kernel on, so that form is allowed. When the kernel that
+# holds such a temporary is itself inlined, `inl_rename_map` renames the temporary like any local of that kernel: it gets `_<callee>_c<site>`, and one more `_`
+# for each name that was taken. Each level of nesting adds one such suffix, so the form is allowed with any number of them.
+parse_is_reserved_name(s) = s isa Symbol && startswith(string(s), "__") && !occursin(r"^__inl_.+_[0-9]+_[0-9]+(_.+_c[0-9]+_*)*$", string(s))
 
 function parse_reserved_names!(acc::Set{Symbol}, e)
     if e isa Symbol

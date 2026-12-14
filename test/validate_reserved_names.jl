@@ -9,7 +9,12 @@ Checks of the name guards: the reserved-prefix guard, and the inliner's rename o
   2. Names that look alike but are not reserved are accepted: one underscore, `__` inside a name, the inliner's `__inl_<callee>_<site>_<i>`.
   3. No kernel of the three corpora is refused (stored generated files are skipped, as validate_shadow_names.jl skips them).
   4. INLINER: a caller variable named like the rename of a callee local no longer overwrites it. The inlined kernel computes what the source computes.
-  5. SABOTAGE: without the guard the kernels are accepted, and without the `taken` set the inlined kernel computes another result. A check fails in both.
+  5. NESTED INLINING: a kernel that holds an inliner temporary (an expression or a literal as argument of a call) and is itself inlined. The temporary gets the
+     rename suffix of the outer call, `__inl_inner_1_3_middle_c1`, and the guard accepts it, with one, two and three levels, with two call sites of the outer
+     kernel, and with the underscore that a taken name adds. The file entry points generate code, the inlined kernel computes what the source computes, and
+     the adjoint agrees with finite differences. Names that only look like it stay refused.
+  6. SABOTAGE: without the guard the kernels are accepted, and without the `taken` set the inlined kernel computes another result. A check fails in both.
+     A guard that knows only the form without suffix fails the nested checks. A guard that accepts every `__inl_` name fails the refusals.
 =#
 include(joinpath(@__DIR__, "..", "src", "STADE.jl"))
 
@@ -91,6 +96,12 @@ function validate_reserved_names(; sabotage::Bool = true)
     for ok in ("_cse_0", "a__b", "x__", "cse_0", "__inl_h_1_1", "__inl_my_callee_12_3")
         check(!STADE.parse_is_reserved_name(Symbol(ok)), "`$ok` is not reserved")
     end
+    for ok in ("__inl_inner_1_3_middle_c1", "__inl_inner_1_3_middle_c1_", "__inl_inner_1_3_middle_c1__", "__inl_inner_1_3_mid2_c1_middle_c2", "__inl_my_callee_12_3_top_c10")
+        check(!STADE.parse_is_reserved_name(Symbol(ok)), "`$ok` (a renamed temporary of the inliner) is not reserved")
+    end
+    for no in ("__inl_h_1_1_x", "__inl_h_1_1_c1", "__inl_h_1_1_x_c", "__inl_h_1_1_x_cc1", "__cse_0_h_c1", "__x_h_c1", "__inl_h_1_1__c1", "__inl_h_1_1_x_c1x")
+        check(STADE.parse_is_reserved_name(Symbol(no)), "`$no` is reserved")
+    end
     for no in ("__inl_h", "__inl_h_1", "__inl_h_a_1", "__cse_0", "__x")
         check(STADE.parse_is_reserved_name(Symbol(no)), "`$no` is reserved")
     end
@@ -123,9 +134,39 @@ function validate_reserved_names(; sabotage::Bool = true)
     pinl = STADE.inl_inline_calls(STADE.io_read_kernel_corpus(ppath))
     check(occursin("t_h_c1", STADE.io_expr_to_source(pinl[:inl_plain])) && !occursin("t_h_c1_", STADE.io_expr_to_source(pinl[:inl_plain])), "a name that is not taken is not changed")
 
-    # 5. sabotage
+    # 5. nested inlining: the temporary of an inlined kernel is renamed by the outer inlining
+    rn_nest_inner = "function inner(x, y, s)\n    for i = 1:3\n        y[i] = s * x[i]\n    end\n    return nothing\nend\n"
+    rn_nest_cases = [
+        ("expression argument", rn_nest_inner * "function middle(x, y, c)\n    inner(x, y, 2.0 * c)\n    return nothing\nend\nfunction root(x, y, c)\n    middle(x, y, c)\n    return nothing\nend\n"),
+        ("literal argument", rn_nest_inner * "function middle(x, y, c)\n    inner(x, y, 2.0)\n    return nothing\nend\nfunction root(x, y, c)\n    middle(x, y, c)\n    return nothing\nend\n"),
+        ("three levels", rn_nest_inner * "function mid2(x, y, c)\n    inner(x, y, 3.0 * c)\n    return nothing\nend\nfunction middle(x, y, c)\n    mid2(x, y, c + 1.0)\n    return nothing\nend\nfunction root(x, y, c)\n    middle(x, y, c)\n    return nothing\nend\n"),
+        ("two call sites of the outer kernel", rn_nest_inner * "function middle(x, y, c)\n    inner(x, y, 2.0 * c)\n    return nothing\nend\nfunction root(x, y, c)\n    middle(x, y, c)\n    middle(x, y, c + 1.0)\n    return nothing\nend\n"),
+        ("the outer kernel also calls the inner one directly", rn_nest_inner * "function middle(x, y, c)\n    inner(x, y, 2.0 * c)\n    return nothing\nend\nfunction root(x, y, c)\n    middle(x, y, c)\n    inner(x, y, c * c)\n    return nothing\nend\n"),
+        ("a caller variable has the name of the renamed temporary", rn_nest_inner * "function middle(x, y, c)\n    inner(x, y, 2.0 * c)\n    return nothing\nend\nfunction root(x, y, c)\n    __inl_inner_1_3_middle_c1 = 5.0\n    middle(x, y, c)\n    y[4] = y[4] + __inl_inner_1_3_middle_c1 * c\n    return nothing\nend\n"),
+    ]
+    mktempdir() do ndir
+        for (label, src) in rn_nest_cases
+            npath = joinpath(ndir, "root.jl"); write(npath, src)
+            ks = STADE.io_read_kernel_corpus(npath)
+            ninl = STADE.inl_inline_calls(ks)
+            refused = try STADE.parse_check_reserved_names(ninl[:root]); false catch; true end
+            check(!refused, "nested inlining, $label: the inlined kernel is accepted by the guard")
+            check(rn_run(collect(values(ks)), :root) == rn_run([ninl[:root]], :root), "nested inlining, $label: the inlined kernel computes what the source computes")
+            for (gen, gname) in ((STADE.stade_adjoint_file, "adjoint"), (STADE.stade_tangent_file, "tangent"))
+                outp = joinpath(ndir, "root_out_$(gname).jl")
+                ok = try gen(npath, outp); isfile(outp) && filesize(outp) > 0 catch; false end
+                check(ok, "nested inlining, $label: stade_$(gname)_file writes the kernel")
+            end
+            r = try STADE.stade_validate_adjoint_file(npath; trials = 3) catch ex; (ok = false,) end
+            check(r.ok === true, "nested inlining, $label: the adjoint agrees with finite differences")
+        end
+    end
+
+    # 6. sabotage
     if sabotage
         for (label, sab) in (("the reserved guard does nothing", "parse_check_reserved_names(expr::Expr) = nothing"),
+                             ("the guard knows the inliner form without a suffix only", "parse_is_reserved_name(s) = s isa Symbol && startswith(string(s), \"__\") && !occursin(r\"^__inl_.+_[0-9]+_[0-9]+\$\", string(s))"),
+                             ("the guard accepts every inliner name", "parse_is_reserved_name(s) = s isa Symbol && startswith(string(s), \"__\") && !occursin(r\"^__inl_\", string(s))"),
                              ("the guard accepts every name", "parse_is_reserved_name(s) = false"),
                              ("the inliner ignores the taken names", "function inl_rename_map(k, b::Expr, id::Int, taken::Set{Symbol}); params = Set(k.sig.args); locals = Set{Symbol}(); inl_collect_locals!(b, params, locals); return Dict{Symbol,Symbol}(v => Symbol(String(v) * \"_\" * String(k.sig.name) * \"_c\" * string(id)) for v in locals); end"))
             script = """
